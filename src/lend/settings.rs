@@ -1,6 +1,8 @@
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use super::modems::is_model;
+
 pub const DEFAULT_PATH: &str = "/data/moblink-lend/settings";
 const DEFAULT_PORT: u16 = 7777;
 const MAX_STREAMS: usize = 8;
@@ -24,7 +26,7 @@ pub enum Streams {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modems {
     All,
-    /// USB ports or interface names, with the line they are written in
+    /// Names as `modems.rs` gives them, with the line they are written in
     List(usize, Vec<String>),
 }
 
@@ -176,12 +178,15 @@ pub fn parse_modems(line: usize, value: &str) -> Result<Modems, String> {
     }
     let mut names: Vec<String> = vec![];
     for word in value.split_whitespace() {
+        let (place, model) = word.split_once('@').unwrap_or((word, "0000:0000"));
         let valid = word.len() <= 64
-            && word
+            && !place.is_empty()
+            && place
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-._:".contains(c));
+                .all(|c| c.is_ascii_alphanumeric() || "-._:".contains(c))
+            && is_model(model);
         if word == "all" || !valid {
-            return Err(format!("{word:?} is not a USB port or interface name"));
+            return Err(format!("{word:?} can't be the name of a modem"));
         }
         if !names.iter().any(|name| name == word) {
             names.push(word.to_string());
@@ -205,7 +210,7 @@ mod tests {
     fn full_file() {
         let settings = parse(
             b"# comment\r\n\nLEND=on\r\n PASSWORD = a = \"b\" # c \n\
-              STREAMS=192.0.2.10  ws://192.0.2.11:7778/ 192.0.2.10:7777\nMODEMS=3-1.1.3 wwan0\n",
+              STREAMS=192.0.2.10  ws://192.0.2.11:7778/ 192.0.2.10:7777\nMODEMS=3-1.1.3 3-1.3@04e8:6863 wwan0\n",
         )
         .ok()
         .unwrap();
@@ -220,7 +225,10 @@ mod tests {
         );
         assert_eq!(
             settings.modems,
-            Modems::List(6, vec!["3-1.1.3".into(), "wwan0".into()])
+            Modems::List(
+                6,
+                vec!["3-1.1.3".into(), "3-1.3@04e8:6863".into(), "wwan0".into()]
+            )
         );
     }
 
@@ -262,11 +270,19 @@ mod tests {
             ),
             (
                 "MODEMS=all wwan0",
-                "settings line 1: MODEMS: \"all\" is not a USB port or interface name",
+                "settings line 1: MODEMS: \"all\" can't be the name of a modem",
             ),
             (
                 "MODEMS=../x",
-                "settings line 1: MODEMS: \"../x\" is not a USB port or interface name",
+                "settings line 1: MODEMS: \"../x\" can't be the name of a modem",
+            ),
+            (
+                "MODEMS=3-1.3@phone",
+                "settings line 1: MODEMS: \"3-1.3@phone\" can't be the name of a modem",
+            ),
+            (
+                "MODEMS=@04e8:6863",
+                "settings line 1: MODEMS: \"@04e8:6863\" can't be the name of a modem",
             ),
             (
                 "MODEMS=",

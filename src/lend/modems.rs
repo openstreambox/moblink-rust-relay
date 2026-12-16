@@ -11,7 +11,7 @@ pub enum Kind {
     /// A mobile modem, lent by `MODEMS=all`
     Modem,
     /// Could be a tethered phone or a stick behind its own router, but also an
-    /// Ethernet adapter. Lent only if it is named.
+    /// Ethernet adapter. Lent only if its name says which device is meant.
     MaybeModem,
     /// Ethernet, Wi-Fi, virtual. Never lent.
     Other,
@@ -20,16 +20,71 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub interface: String,
+    /// What the kernel knows the interface by. Not known if the name moved to
+    /// another device while this one was looked at.
+    pub index: Option<u32>,
     /// Name of the USB device, such as `3-1.1.3`
     pub port: Option<String>,
+    /// Vendor and product of the USB device, such as `04e8:6863`
+    pub model: Option<String>,
     pub label: String,
     pub kind: Kind,
 }
 
 impl Device {
-    /// Stable name: survives a changed interface name if there is a USB port.
-    pub fn name(&self) -> &str {
-        self.port.as_deref().unwrap_or(&self.interface)
+    /// How to name it in the settings. A port is enough for a real modem.
+    /// Anything else needs the model too, because the next device in that port
+    /// could be an Ethernet adapter. Interface names move between USB devices,
+    /// so they are only for modems that aren't on USB.
+    pub fn name(&self) -> String {
+        match (&self.port, &self.model) {
+            (Some(port), Some(model)) if self.kind == Kind::MaybeModem => {
+                format!("{port}@{model}")
+            }
+            (Some(port), _) => port.clone(),
+            (None, _) => self.interface.clone(),
+        }
+    }
+
+    fn is_named(&self, name: &str, other_port: Option<&str>) -> bool {
+        let (place, model) = split(name);
+        let place_fits = match &self.port {
+            Some(port) => port == place || other_port == Some(port),
+            None => self.interface == place,
+        };
+        let model_fits = match model {
+            Some(model) => self
+                .model
+                .as_ref()
+                .is_some_and(|own| own.eq_ignore_ascii_case(model)),
+            None => self.kind == Kind::Modem,
+        };
+        place_fits && model_fits && self.kind != Kind::Other
+    }
+}
+
+/// `3-1.3@04e8:6863` is a port and a model.
+fn split(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('@') {
+        Some((place, model)) => (place, Some(model)),
+        None => (name, None),
+    }
+}
+
+/// Why a name finds nothing although something is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// It can never be right
+    Name(String),
+    /// The port holds something else now, which may change again
+    Port(String),
+}
+
+impl Problem {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Name(text) | Self::Port(text) => text,
+        }
     }
 }
 
@@ -48,15 +103,31 @@ impl Sysfs {
             .iter()
             .map(|interface| self.device(interface))
             .collect();
-        devices.sort_by(|a, b| (a.name(), &a.interface).cmp(&(b.name(), &b.interface)));
+        devices.sort_by_key(|device| (device.name(), device.interface.clone()));
         devices
     }
 
     pub fn device(&self, interface: &str) -> Device {
+        let index = self.index(interface);
+        let mut device = self.describe(interface);
+        device.index = index.filter(|_| self.index(interface) == index);
+        device
+    }
+
+    fn index(&self, interface: &str) -> Option<u32> {
+        read(&self.0.join("class/net").join(interface).join("ifindex"))
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    fn describe(&self, interface: &str) -> Device {
         let net = self.0.join("class/net").join(interface);
         let mut device = Device {
             interface: interface.to_string(),
+            index: None,
             port: None,
+            model: None,
             label: "modem".to_string(),
             kind: Kind::Other,
         };
@@ -77,6 +148,9 @@ impl Sysfs {
             return device;
         };
         device.port = file_name(usb);
+        let (vendor, product) = (read(&usb.join("idVendor")), read(&usb.join("idProduct")));
+        let model = format!("{}:{}", vendor.trim(), product.trim());
+        device.model = is_model(&model).then_some(model);
         if let Some(label) = clean_label(&read(&usb.join("product"))) {
             device.label = label;
         }
@@ -143,18 +217,12 @@ impl Sysfs {
 pub fn select(sysfs: &Sysfs, devices: &[Device], names: &[String]) -> Vec<Result<Device, String>> {
     let mut selected: Vec<Result<Device, String>> = vec![];
     for name in names {
-        let other_name = sysfs.other_name(name);
+        let other_port = sysfs.other_name(split(name).0);
         let mut found = false;
-        for device in devices.iter().filter(|device| {
-            device.interface == *name
-                || device
-                    .port
-                    .as_ref()
-                    .is_some_and(|port| port == name || other_name.as_ref() == Some(port))
-        }) {
-            if device.kind == Kind::Other {
-                continue;
-            }
+        for device in devices
+            .iter()
+            .filter(|device| device.is_named(name, other_port.as_deref()))
+        {
             found = true;
             if !selected.contains(&Ok(device.clone())) {
                 selected.push(Ok(device.clone()));
@@ -167,18 +235,58 @@ pub fn select(sysfs: &Sysfs, devices: &[Device], names: &[String]) -> Vec<Result
     selected
 }
 
-/// The first name that belongs to something that must not be lent.
-pub fn refused<'a>(sysfs: &Sysfs, devices: &[Device], names: &'a [String]) -> Option<&'a str> {
-    names
-        .iter()
-        .find(|name| {
-            let name = std::slice::from_ref(*name);
-            let present = devices.iter().any(|device| {
-                device.interface == name[0] || device.port.as_deref() == Some(name[0].as_str())
-            });
-            present && select(sysfs, devices, name).iter().all(Result::is_err)
-        })
-        .map(String::as_str)
+/// The device a person means with a port or an interface name, if it can be
+/// lent.
+pub fn meant<'a>(sysfs: &Sysfs, devices: &'a [Device], name: &str) -> Option<&'a Device> {
+    let other_port = sysfs.other_name(name);
+    devices.iter().find(|device| {
+        device.kind != Kind::Other
+            && (device.interface == name
+                || device.port.is_some()
+                    && (device.port.as_deref() == Some(name) || device.port == other_port))
+    })
+}
+
+pub fn problem(sysfs: &Sysfs, devices: &[Device], name: &str) -> Option<Problem> {
+    let found = select(sysfs, devices, &[name.to_string()]);
+    if found.iter().any(Result::is_ok) {
+        return None;
+    }
+    let (place, _) = split(name);
+    let other_port = sysfs.other_name(place);
+    let in_port = devices.iter().find(|device| {
+        device.port.is_some()
+            && (device.port.as_deref() == Some(place) || device.port == other_port)
+    });
+    if let Some(device) = in_port {
+        return Some(Problem::Port(if device.kind == Kind::Other {
+            format!("{name:?} holds no modem now")
+        } else {
+            format!(
+                "{name:?} holds {} now, its name is {:?}",
+                device.label,
+                device.name()
+            )
+        }));
+    }
+    let device = devices.iter().find(|device| device.interface == place)?;
+    Some(Problem::Name(if device.kind == Kind::Other {
+        format!("{name:?} is not a modem")
+    } else {
+        format!(
+            "{name:?} can become another device's name, write {:?}",
+            device.name()
+        )
+    }))
+}
+
+/// Vendor and product as four hexadecimal digits each
+pub fn is_model(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(vendor, product)| {
+        [vendor, product]
+            .iter()
+            .all(|id| id.len() == 4 && id.chars().all(|c| c.is_ascii_hexdigit()))
+    })
 }
 
 /// A modem also has a serial or control port next to its network interface. An
@@ -267,11 +375,14 @@ pub mod tests {
             for path in more {
                 fs::create_dir_all(self.0.join(format!("devices/{port}/{path}"))).unwrap();
             }
-            fs::write(
-                self.0.join(format!("devices/{port}/product")),
-                format!("{product}\n"),
-            )
-            .unwrap();
+            for (file, contents) in [
+                ("product", product),
+                ("idVendor", "04e8"),
+                ("idProduct", "6863"),
+            ] {
+                let file = self.0.join(format!("devices/{port}/{file}"));
+                fs::write(file, format!("{contents}\n")).unwrap();
+            }
             symlink("../../../bus/usb", function.join("subsystem")).unwrap();
             symlink(
                 format!("../../../drivers/{driver}"),
@@ -285,9 +396,23 @@ pub mod tests {
             let net = self.0.join("class/net").join(interface);
             fs::create_dir_all(&net).unwrap();
             fs::write(net.join("uevent"), uevent).unwrap();
+            let count = list(&self.0.join("class/net")).len() as u32;
+            self.index(interface, 100 + count);
             if let Some(device) = device {
                 symlink(device, net.join("device")).unwrap();
             }
+        }
+
+        pub fn index(&self, interface: &str, index: u32) {
+            let file = self.0.join(format!("class/net/{interface}/ifindex"));
+            fs::write(file, format!("{index}\n")).unwrap();
+        }
+
+        /// Another device in the same port
+        pub fn swap(&self, port: &str, vendor: &str, product: &str) {
+            let usb = self.0.join(format!("devices/{port}"));
+            fs::write(usb.join("idVendor"), format!("{vendor}\n")).unwrap();
+            fs::write(usb.join("idProduct"), format!("{product}\n")).unwrap();
         }
 
         fn socket(&self, hub: &str, function: &str, socket: u32) -> PathBuf {
@@ -330,7 +455,7 @@ pub mod tests {
             .sysfs()
             .devices()
             .into_iter()
-            .map(|device| (device.name().to_string(), device.label, device.kind))
+            .map(|device| (device.name(), device.label, device.kind))
             .collect();
         let row = |name: &str, label: &str, kind| (name.to_string(), label.to_string(), kind);
         assert_eq!(
@@ -338,7 +463,7 @@ pub mod tests {
             [
                 row("3-1.1.3", "FM350-GL", Kind::Modem),
                 row("3-1.2", "modem", Kind::Modem),
-                row("3-1.3", "Galaxy", Kind::MaybeModem),
+                row("3-1.3@04e8:6863", "Galaxy", Kind::MaybeModem),
                 row("3-1.4", "802.11ac", Kind::Other),
                 row("3-1.5", "Stick", Kind::Modem),
                 row("4-1", "USB 10/100/1G LAN", Kind::Other),
@@ -367,34 +492,107 @@ pub mod tests {
         let found = select(
             &sysfs,
             &sysfs.devices(),
-            &["3-1.1.3".into(), "fm350".into()],
+            &["3-1.1.3".into(), "3-1.1.3@04e8:6863".into()],
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].as_ref().unwrap().interface, "fm350");
+        let meant = meant(&sysfs, &sysfs.devices(), "3-1.1.3").unwrap().name();
+        assert_eq!(meant, "4-1.1.3");
+    }
+
+    fn found(tree: &Tree, name: &str) -> Option<String> {
+        let sysfs = tree.sysfs();
+        let devices = sysfs.devices();
+        let mut found = select(&sysfs, &devices, &[name.to_string()]);
+        assert_eq!(found.len(), 1);
+        found.remove(0).ok().map(|device| device.interface)
+    }
+
+    fn problem_with(tree: &Tree, name: &str) -> Option<Problem> {
+        let sysfs = tree.sysfs();
+        problem(&sysfs, &sysfs.devices(), name)
     }
 
     #[test]
-    fn named_devices() {
+    fn the_next_device_in_a_port_is_not_lent() {
         let tree = Tree::new();
-        tree.usb("phone", "3-1.3", "Galaxy", "rndis_host", &[]);
-        tree.usb("wlan1", "3-1.4", "802.11ac", "rtw88_8822bu", &[]);
-        tree.net("eth0", "", None);
+        tree.usb("usb0", "3-1.3", "Galaxy", "rndis_host", &[]);
+        assert_eq!(found(&tree, "3-1.3@04e8:6863").as_deref(), Some("usb0"));
+        assert_eq!(found(&tree, "3-1.3@04E8:6863").as_deref(), Some("usb0"));
+        // The port alone doesn't tell the phone from an Ethernet adapter.
+        assert_eq!(found(&tree, "3-1.3"), None);
+        tree.swap("3-1.3", "0bda", "8156");
+        assert_eq!(found(&tree, "3-1.3@04e8:6863"), None);
+        // With a real modem it does, also when that one is replaced.
+        tree.usb("wwan0", "3-1.2", "FM350-GL", "cdc_mbim", &[]);
+        assert_eq!(found(&tree, "3-1.2").as_deref(), Some("wwan0"));
+        tree.swap("3-1.2", "2c7c", "0801");
+        assert_eq!(found(&tree, "3-1.2").as_deref(), Some("wwan0"));
+    }
+
+    #[test]
+    fn interface_names_are_not_for_usb() {
+        let tree = Tree::new();
+        let pci = tree.0.join("devices/pci");
+        fs::create_dir_all(&pci).unwrap();
+        symlink("../../bus/pci", pci.join("subsystem")).unwrap();
+        tree.usb("wwan0", "3-1.2", "FM350-GL", "cdc_mbim", &[]);
+        tree.net("wwan1", "DEVTYPE=wwan\n", Some(&pci));
+        assert_eq!(found(&tree, "wwan0"), None);
+        assert_eq!(found(&tree, "wwan1").as_deref(), Some("wwan1"));
+        let text = "\"wwan0\" can become another device's name, write \"3-1.2\"";
+        assert_eq!(
+            problem_with(&tree, "wwan0"),
+            Some(Problem::Name(text.into()))
+        );
+        // Typed by a person, both mean the device that is there now.
         let sysfs = tree.sysfs();
         let devices = sysfs.devices();
-        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let name = |typed| meant(&sysfs, &devices, typed).map(Device::name);
+        assert_eq!(name("wwan0").as_deref(), Some("3-1.2"));
+        assert_eq!(name("wwan1").as_deref(), Some("wwan1"));
+        assert_eq!(name("wwan2"), None);
+    }
+
+    #[test]
+    fn a_name_that_finds_nothing_is_explained() {
+        let tree = Tree::new();
+        tree.usb("usb0", "3-1.3", "Galaxy", "rndis_host", &[]);
+        tree.usb("wlan1", "3-1.4", "802.11ac", "rtw88_8822bu", &[]);
+        tree.net("eth0", "", None);
+        assert_eq!(problem_with(&tree, "3-1.3@04e8:6863"), None);
+        assert_eq!(problem_with(&tree, "9-9"), None);
+        let name = |text: &str| Some(Problem::Name(text.into()));
+        let port = |text: &str| Some(Problem::Port(text.into()));
+        assert_eq!(problem_with(&tree, "eth0"), name("\"eth0\" is not a modem"));
         assert_eq!(
-            refused(&sysfs, &devices, &names(&["3-1.3", "phone", "9-9"])),
-            None
+            problem_with(&tree, "wlan1"),
+            name("\"wlan1\" is not a modem")
         );
         assert_eq!(
-            refused(&sysfs, &devices, &names(&["phone", "eth0"])),
-            Some("eth0")
+            problem_with(&tree, "3-1.4"),
+            port("\"3-1.4\" holds no modem now")
         );
-        assert_eq!(refused(&sysfs, &devices, &names(&["3-1.4"])), Some("3-1.4"));
-        // Something else in a named port later on is the same as nothing.
-        assert_eq!(
-            select(&sysfs, &devices, &names(&["3-1.4"])),
-            [Err("3-1.4".to_string())]
-        );
+        for typed in ["3-1.3", "3-1.3@12d1:14dc"] {
+            assert_eq!(
+                problem_with(&tree, typed),
+                port(&format!(
+                    "{typed:?} holds Galaxy now, its name is \"3-1.3@04e8:6863\""
+                ))
+            );
+        }
+        let sysfs = tree.sysfs();
+        assert_eq!(meant(&sysfs, &sysfs.devices(), "wlan1"), None);
+        assert_eq!(meant(&sysfs, &sysfs.devices(), "3-1.4"), None);
+    }
+
+    #[test]
+    fn an_interface_without_an_index_is_unknown() {
+        let tree = Tree::new();
+        tree.usb("wwan0", "3-1.2", "FM350-GL", "cdc_mbim", &[]);
+        tree.index("wwan0", 9);
+        assert_eq!(tree.sysfs().device("wwan0").index, Some(9));
+        fs::remove_file(tree.0.join("class/net/wwan0/ifindex")).unwrap();
+        assert_eq!(tree.sysfs().device("wwan0").index, None);
     }
 }

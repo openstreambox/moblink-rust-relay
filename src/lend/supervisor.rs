@@ -12,12 +12,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::meter::{Login, Meter};
+use super::meter::{Clock, Login, Meter};
 use super::modems::{Kind, Sysfs};
 use super::plan::{End, Interface, Network, Slot, StreamPath, StreamWay, discovered};
 use super::route::Routes;
 use super::settings::{Settings, Streams};
-use super::status::{LinkState, Modem, Report, State, Stream, StreamProblem, unix_now};
+use super::status::{LinkState, Modem, Report, State, Stream, StreamProblem, unix_time};
 use crate::relay::Relay;
 use crate::utils::MDNS_SERVICE_TYPE;
 
@@ -51,6 +51,7 @@ pub struct Supervisor {
     discovery: Option<Discovery>,
     running: BTreeMap<Key, Running>,
     meters: BTreeMap<Key, Meter>,
+    clock: Clock,
     stopping: JoinSet<()>,
     journal: Journal,
     machine: Vec<u8>,
@@ -66,6 +67,7 @@ impl Supervisor {
             routes: Routes::new()?,
             running: BTreeMap::new(),
             meters: BTreeMap::new(),
+            clock: Clock::new(Instant::now(), unix_time()),
             stopping: JoinSet::new(),
             journal: Journal::default(),
             machine: std::fs::read("/etc/machine-id").unwrap_or_default(),
@@ -162,8 +164,8 @@ impl Supervisor {
                 relay.set_bind_address(path.modem.address.to_string()).await;
                 relay
                     .set_bind_devices(
-                        Some(path.modem.interface),
-                        path.way.bound.then_some(path.way.end.interface),
+                        Some(path.modem.index),
+                        path.way.bound.then_some(path.way.end.index),
                     )
                     .await;
                 relay
@@ -225,7 +227,7 @@ impl Supervisor {
 
     fn report(&mut self, slots: &[Slot], streams: &[StreamPath]) -> Report {
         let now = Instant::now();
-        let unix = unix_now();
+        self.clock.follow(now, unix_time());
         let mut modems = vec![];
         for slot in slots {
             let mut links = vec![];
@@ -239,25 +241,24 @@ impl Supervisor {
                     login.refused = *running.refused.lock().unwrap();
                     traffic = running.relay.traffic();
                 }
-                meter.update(now, unix, traffic, login);
+                meter.update(now, traffic, login);
                 if slot.path.is_ok() && stream.way.is_some() {
                     self.journal.link(now, &key, &slot.label, meter.state());
                 }
-                links.push(meter.link(stream.stream));
+                links.push(meter.link(stream.stream, &self.clock));
             }
-            if let Err(problem) = slot.path {
-                self.journal
-                    .modem(now, &slot.id, &slot.label, Some(problem));
-            } else {
-                self.journal.modem(now, &slot.id, &slot.label, None);
-            }
-            modems.push(Modem::new(
+            let problem = slot.path.as_ref().err().copied();
+            self.journal.modem(now, slot, problem);
+            let mut modem = Modem::new(
+                slot.name.clone(),
                 slot.port.clone(),
                 slot.interface.clone(),
                 slot.label.clone(),
-                slot.path.as_ref().err().copied(),
+                problem,
                 links,
-            ));
+            );
+            modem.note = slot.note.clone();
+            modems.push(modem);
         }
         for stream in streams {
             self.journal
@@ -468,14 +469,12 @@ impl Journal {
         self.note(now, format!("{label} ({modem}) to {stream}"), text);
     }
 
-    fn modem(&mut self, now: Instant, modem: &str, label: &str, problem: Option<LinkState>) {
-        let text = problem.map(LinkState::text).unwrap_or("online");
-        // A modem that is gone has no label any more
-        let name = format!("modem {modem}");
-        if problem.is_none() {
-            self.note(now, name, &format!("{text} ({label})"));
-        } else {
-            self.note(now, name, text);
+    fn modem(&mut self, now: Instant, slot: &Slot, problem: Option<LinkState>) {
+        let name = format!("modem {}", slot.id);
+        match (problem, &slot.note) {
+            (None, _) => self.note(now, name, &format!("online ({})", slot.label)),
+            (Some(_), Some(note)) => self.note(now, name, note),
+            (Some(problem), None) => self.note(now, name, problem.text()),
         }
     }
 

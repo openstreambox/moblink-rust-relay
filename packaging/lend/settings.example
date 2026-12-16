@@ -15,6 +15,7 @@ STREAMS=auto
 #STREAMS=192.0.2.10 192.0.2.11:7777
 
 # all: every modem. Never Ethernet or Wi-Fi.
-# Otherwise USB ports or interface names from `moblink-lend modems`.
+# Otherwise names from `moblink-lend modems`, separated by spaces: a USB port,
+# for a phone or a stick together with its USB ID.
 MODEMS=all
-#MODEMS=3-1.1.3 wwan0
+#MODEMS=3-1.1.3 3-1.3@04e8:6863

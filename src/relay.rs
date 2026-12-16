@@ -75,10 +75,10 @@ struct RelayInner {
     me: Weak<Mutex<Self>>,
     /// Store a local IP address  for binding UDP sockets
     bind_address: String,
-    /// Network device the destination socket is tied to
-    destination_device: Option<String>,
-    /// Network device the streamer is reached through
-    streamer_device: Option<String>,
+    /// Index of the network device the destination socket is tied to
+    destination_device: Option<u32>,
+    /// Index of the network device the streamer is reached through
+    streamer_device: Option<u32>,
     traffic: Arc<TrafficCounters>,
     relay_id: Uuid,
     streamer_url: String,
@@ -216,7 +216,7 @@ impl RelayInner {
 
         let connection = timeout(
             Duration::from_secs(10),
-            connect_to_streamer(&request, self.streamer_device.as_deref()),
+            connect_to_streamer(&request, self.streamer_device),
         )
         .await;
         match connection {
@@ -524,7 +524,7 @@ impl RelayInner {
         // Create a UDP socket bound for receiving packets from the server.
         // Use dual-stack socket creation.
         let streamer_socket = create_dual_stack_udp_socket(local_bind_addr_for_streamer).await?;
-        if let Some(device) = &self.streamer_device {
+        if let Some(device) = self.streamer_device {
             bind_device(&streamer_socket, device)?;
         }
         let streamer_port = streamer_socket.local_addr()?.port();
@@ -541,7 +541,7 @@ impl RelayInner {
         // Use dual-stack socket creation.
         let destination_socket =
             create_dual_stack_udp_socket(local_bind_addr_for_destination).await?;
-        if let Some(device) = &self.destination_device {
+        if let Some(device) = self.destination_device {
             bind_device(&destination_socket, device)?;
         }
 
@@ -690,10 +690,12 @@ impl Relay {
     }
 
     /// Ties the sockets to network devices, whatever the routing table prefers.
-    /// The device still needs a route to the other side. With a streamer
-    /// device the streamer URL needs an IPv4 address instead of a name.
-    /// Linux only, elsewhere the relay fails to connect. Call before `start`.
-    pub async fn set_bind_devices(&self, destination: Option<String>, streamer: Option<String>) {
+    /// Takes interface indexes: unlike a name, an index never moves on to
+    /// another device. The device still needs a route to the other side. With a
+    /// streamer device the streamer URL needs an IPv4 address instead of a
+    /// name. Linux only, elsewhere the relay fails to connect. Call before
+    /// `start`.
+    pub async fn set_bind_devices(&self, destination: Option<u32>, streamer: Option<u32>) {
         let mut inner = self.inner.lock().await;
         inner.destination_device = destination;
         inner.streamer_device = streamer;
@@ -1050,15 +1052,19 @@ mod connection_tests {
         relay.stop().await;
     }
 
+    /// The kernel gives the first index to lo.
+    #[cfg(target_os = "linux")]
+    const LOOPBACK: u32 = 1;
+    #[cfg(target_os = "linux")]
+    const NO_DEVICE: u32 = 0x7fff_0000;
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bound_devices_carry_and_count_traffic() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Relay::new();
         relay.set_bind_address("127.0.0.1".into()).await;
-        relay
-            .set_bind_devices(Some("lo".into()), Some("lo".into()))
-            .await;
+        relay.set_bind_devices(Some(LOOPBACK), Some(LOOPBACK)).await;
         relay
             .setup(
                 format!("ws://{}", listener.local_addr().unwrap()),
@@ -1123,16 +1129,17 @@ mod connection_tests {
     #[tokio::test]
     async fn no_tunnel_without_its_devices() {
         for (destination, streamer) in [
-            (Some("no-such-device"), None),
-            (None, Some("no-such-device")),
+            (Some(NO_DEVICE), None),
+            (None, Some(NO_DEVICE)),
+            // To the kernel this means: not tied to any
+            (Some(0), None),
+            (None, Some(0)),
         ] {
             let (relay, mut server, _listener) = pair().await;
             relay.set_bind_address("127.0.0.1".into()).await;
             identify(&mut server, MoblinkResult::Ok(Present {})).await;
             wait_state(&relay, true, false).await;
-            relay
-                .set_bind_devices(destination.map(Into::into), streamer.map(Into::into))
-                .await;
+            relay.set_bind_devices(destination, streamer).await;
             let request = MessageToRelay::Request(MessageRequest {
                 id: 1,
                 data: MessageRequestData::StartTunnel(StartTunnelRequest {
@@ -1162,15 +1169,17 @@ mod connection_tests {
     async fn streamer_is_not_reached_past_its_device() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = url::Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        // Nobody accepts here, so without the device check this would hang.
-        let connecting = connect_to_streamer(&url, Some("no-such-device"));
-        let error = timeout(Duration::from_secs(3), connecting)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("No such device"), "{error}");
+        for device in [NO_DEVICE, 0] {
+            // Nobody accepts here, so without the device check this would hang.
+            let connecting = connect_to_streamer(&url, Some(device));
+            let error = timeout(Duration::from_secs(3), connecting)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.to_string().contains("No such device"), "{error}");
+        }
         let url = url::Url::parse("ws://streamer.local:7777").unwrap();
-        assert!(connect_to_streamer(&url, Some("lo")).await.is_err());
+        assert!(connect_to_streamer(&url, Some(LOOPBACK)).await.is_err());
     }
 
     #[test]
@@ -1416,7 +1425,7 @@ mod connection_tests {
 
 async fn connect_to_streamer(
     url: &url::Url,
-    device: Option<&str>,
+    device: Option<u32>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, AnyError> {
     let Some(device) = device else {
         return Ok(connect_async(url.to_string()).await?.0);
@@ -1430,12 +1439,33 @@ async fn connect_to_streamer(
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn bind_device<S: AsFd>(socket: &S, device: &str) -> std::io::Result<()> {
-    socket2::SockRef::from(socket).bind_device(Some(device.as_bytes()))
+fn bind_device<S: AsFd>(socket: &S, index: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // The kernel takes an index without a device, and 0 as "any device".
+    let mut name = [0; libc::IF_NAMESIZE];
+    if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = index as libc::c_int;
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTOIFINDEX,
+            (&raw const index).cast(),
+            size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn bind_device<S: AsFd>(_socket: &S, _device: &str) -> std::io::Result<()> {
+fn bind_device<S: AsFd>(_socket: &S, _index: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

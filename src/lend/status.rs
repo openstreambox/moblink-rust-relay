@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::net::SocketAddrV4;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -90,9 +90,13 @@ pub struct Link {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Modem {
+    /// As in the settings
+    pub name: String,
     pub port: Option<String>,
     pub interface: Option<String>,
     pub label: String,
+    /// Why a named modem isn't found although something is there
+    pub note: Option<String>,
     pub state: LinkState,
     pub carrying_since: Option<u64>,
     pub last_reply: Option<u64>,
@@ -107,6 +111,7 @@ impl Modem {
     /// A modem that can't be used has a `problem`. Its links are left out, the
     /// counts up to then are kept.
     pub fn new(
+        name: String,
         port: Option<String>,
         interface: Option<String>,
         label: String,
@@ -114,9 +119,11 @@ impl Modem {
         links: Vec<Link>,
     ) -> Self {
         let mut modem = Self {
+            name,
             port,
             interface,
             label,
+            note: None,
             state: links
                 .iter()
                 .map(|link| link.state)
@@ -187,9 +194,10 @@ impl Report {
         Ok(report)
     }
 
+    /// A clock that was set back makes it look as if it came from the future.
     fn check_age(&mut self, now: u64) {
         let running = matches!(self.state, State::Paused | State::Waiting | State::Lending);
-        if running && now.saturating_sub(self.updated) > STALE {
+        if running && now.abs_diff(self.updated) > STALE {
             *self = Self {
                 updated: self.updated,
                 ..Self::new(State::Error, Some("the service isn't running".into()))
@@ -226,6 +234,9 @@ impl Report {
                 .collect::<Vec<_>>()
                 .join(", ");
             writeln!(text, "\n{} ({place}): {}", modem.label, modem.state.text()).ok();
+            if let Some(note) = &modem.note {
+                writeln!(text, "  {note}").ok();
+            }
             for link in &modem.links {
                 writeln!(
                     text,
@@ -253,23 +264,22 @@ impl Report {
 }
 
 pub fn unix_now() -> u64 {
+    unix_time().as_secs()
+}
+
+pub fn unix_time() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|time| time.as_secs())
         .unwrap_or_default()
 }
 
 /// New file next to the old one, then a rename: nobody sees half a file, and
-/// the mode is right from the first byte.
+/// the mode is right from the first byte. Every writer has its own new file, so
+/// two at once can't mix: the last one wins.
 pub fn replace_file(path: &Path, contents: &[u8], mode: u32, sync: bool) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".new");
+    temporary.push(format!(".{}.new", uuid::Uuid::new_v4().simple()));
     let temporary = PathBuf::from(temporary);
-    if let Err(error) = std::fs::remove_file(&temporary)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -348,6 +358,7 @@ mod tests {
             problem: None,
         });
         report.modems.push(Modem::new(
+            "3-1.1.3".into(),
             Some("3-1.1.3".into()),
             Some("wwan0".into()),
             "FM350-GL".into(),
@@ -370,7 +381,10 @@ mod tests {
         assert_eq!(modem["carrying_since"], 100);
         assert_eq!(modem["up_kbps"], 6200);
         assert_eq!(modem["links"][0]["stream"], "192.0.2.10:7777");
+        assert_eq!(modem["name"], "3-1.1.3");
+        assert_eq!(modem["note"], serde_json::Value::Null);
         let gone = Modem::new(
+            "3-1@04e8:6863".into(),
             Some("3-1".into()),
             None,
             "modem".into(),
@@ -407,6 +421,11 @@ mod tests {
         old.check_age(211);
         assert_eq!(old.state, State::Error);
         assert!(old.modems.is_empty());
+        // The clock was set back by an hour after the last report.
+        let mut early = report();
+        early.updated = 3800;
+        early.check_age(200);
+        assert_eq!(early.state, State::Error);
         let mut off = Report::new(State::Off, None);
         off.check_age(off.updated + 10_000);
         assert_eq!(off.state, State::Off);
@@ -421,6 +440,8 @@ mod tests {
         let mut silent = report();
         silent.modems[0].links[0].last_reply = None;
         assert!(silent.text(200).contains("last reply never"));
+        silent.modems[0].note = Some("holds something else".into());
+        assert!(silent.text(200).contains("\n  holds something else\n"));
     }
 
     #[test]
@@ -429,7 +450,6 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("status.json");
         assert_eq!(Report::read(&path).unwrap().state, State::Off);
-        std::fs::write(directory.join("status.json.new"), "left over").unwrap();
         let written = Report::new(State::Waiting, Some("x".into()));
         written.write(&path).unwrap();
         assert_eq!(Report::read(&path).unwrap(), written);
@@ -437,6 +457,27 @@ mod tests {
         assert_eq!(mode(&path), 0o644);
         replace_file(&path, b"secret", 0o600, true).unwrap();
         assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn two_writers_do_not_mix() {
+        let directory = std::env::temp_dir().join(format!("lend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings");
+        std::thread::scope(|scope| {
+            for writer in b'a'..b'i' {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        replace_file(path, &[writer; 4096], 0o600, false).unwrap();
+                    }
+                });
+            }
+        });
+        let contents = std::fs::read(&path).unwrap();
+        assert_eq!(contents, [contents[0]; 4096]);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         std::fs::remove_dir_all(directory).unwrap();
     }

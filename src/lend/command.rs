@@ -8,9 +8,9 @@ use std::time::Duration;
 use log::info;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use super::modems::{Kind, Sysfs, refused};
+use super::modems::{Device, Kind, Problem, Sysfs, meant, problem};
 use super::notify::notify;
 use super::settings::{self, Modems, Settings, SettingsError, Streams};
 use super::status::{Report, State, replace_file, unix_now};
@@ -19,6 +19,8 @@ use super::supervisor::Supervisor;
 const UNIT: &str = "moblink-lend.service";
 /// EX_CONFIG. The unit isn't started again after it.
 const WRONG_SETTINGS: u8 = 78;
+/// The report is written at every other tick.
+const REPORT_EVERY: Duration = Duration::from_millis(1500);
 
 pub struct Files {
     pub settings: PathBuf,
@@ -29,7 +31,7 @@ impl Files {
     fn load(&self, path: &Path) -> Result<Settings, SettingsError> {
         let contents = fs::read(path)
             .map_err(|error| SettingsError::new(format!("{}: {error}", path.display())))?;
-        validate(&contents)
+        validate(&Sysfs::default(), &contents)
     }
 
     /// The service itself. systemd hands it a copy of the settings, because
@@ -68,7 +70,7 @@ impl Files {
         };
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut last: Option<Report> = None;
+        let mut written: Option<(Instant, State)> = None;
         loop {
             tokio::select! {
                 _ = ticks.tick() => {}
@@ -76,15 +78,13 @@ impl Files {
                 _ = interrupt.recv() => break,
             }
             let report = supervisor.tick();
-            if last.is_none() {
+            if written.is_none() {
                 notify("READY=1");
             }
-            if last
-                .as_ref()
-                .is_none_or(|last| last.state != report.state || report.updated >= last.updated + 2)
-            {
-                self.report(report.clone());
-                last = Some(report);
+            let now = Instant::now();
+            if is_due(written, now, report.state) {
+                written = Some((now, report.state));
+                self.report(report);
             }
             notify("WATCHDOG=1");
         }
@@ -123,6 +123,7 @@ impl Files {
     pub fn check(&self) -> ExitCode {
         match self.load(&self.settings) {
             Ok(settings) if settings.lend => {
+                warn_about_ports(&settings);
                 println!("settings are fine, lending {}", describe(&settings))
             }
             Ok(_) => println!("settings are fine, lending is off"),
@@ -136,20 +137,43 @@ impl Files {
 
     /// Changes LEND and nothing else.
     pub fn switch(&self, on: bool) -> ExitCode {
+        match self.switch_file(&Sysfs::default(), on) {
+            Ok(action) => tell_service(action),
+            Err(code) => code,
+        }
+    }
+
+    /// Returns what the service has to do after it. Switching off always
+    /// works, whatever else is wrong with the settings.
+    fn switch_file(&self, sysfs: &Sysfs, on: bool) -> Result<&'static str, ExitCode> {
         let contents = match fs::read_to_string(&self.settings) {
-            Ok(contents) => contents,
+            Ok(contents) => switched(&contents, on),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return failed("not set up, run: moblink-lend setup".into());
+                return Err(failed("not set up, run: moblink-lend setup".into()));
             }
-            Err(error) => return failed(explain(&self.settings, error)),
+            Err(error) => return Err(failed(explain(&self.settings, error))),
         };
-        self.save_and_restart(&switched(&contents, on))
+        let wrong = validate(sysfs, contents.as_bytes())
+            .inspect(warn_about_ports)
+            .err();
+        if let Some(error) = &wrong {
+            eprintln!("{error}");
+            if on {
+                return Err(ExitCode::from(WRONG_SETTINGS));
+            }
+        }
+        self.save(&contents)?;
+        // It wouldn't start with them.
+        Ok(if wrong.is_some() { "stop" } else { "restart" })
     }
 
     /// Asks for what is missing. Empty answers keep what is set.
     pub fn setup(&self, streams: Option<String>, modems: Option<String>) -> ExitCode {
         match self.ask(streams, modems) {
-            Ok(contents) => self.save_and_restart(&contents),
+            Ok(contents) => match self.save(&contents) {
+                Ok(()) => tell_service("restart"),
+                Err(code) => code,
+            },
             Err(problem) => failed(problem),
         }
     }
@@ -204,41 +228,46 @@ impl Files {
             Some(Modems::List(_, names)) => join(names),
             _ => "all".to_string(),
         };
+        let sysfs = Sysfs::default();
+        let name_modems = |answer: &str| name_modems(&sysfs, answer, &old_modems);
         let modems = match modems {
-            Some(modems) => check_modems(&modems).map(|()| modems)?,
+            Some(modems) => modems,
             None => {
                 if io::stdin().is_terminal() {
                     print!("{}", list_modems());
                 }
                 until_usable(
                     || answer("Modems to lend, or all", &old_modems),
-                    check_modems,
+                    |answer| name_modems(answer).map(drop),
                 )?
             }
         };
+        let modems = name_modems(&modems)?;
         Ok(format!(
             "# Moblink lending, written by: moblink-lend \
-             setup\nLEND=on\nPASSWORD={password}\nSTREAMS={}\nMODEMS={}\n",
+             setup\nLEND=on\nPASSWORD={password}\nSTREAMS={}\nMODEMS={modems}\n",
             streams.trim(),
-            modems.trim()
         ))
     }
 
-    fn save_and_restart(&self, contents: &str) -> ExitCode {
-        if let Err(error) = validate(contents.as_bytes()) {
-            eprintln!("{error}");
-            return ExitCode::from(WRONG_SETTINGS);
-        }
-        if let Err(error) = save(&self.settings, contents.as_bytes()) {
-            return failed(explain(&self.settings, error));
-        }
-        let restarted = Command::new("systemctl").args(["restart", UNIT]).status();
-        if !restarted.is_ok_and(|status| status.success()) {
-            return failed(format!("saved, but systemctl restart {UNIT} failed"));
-        }
-        println!("Saved. Look at it with: moblink-lend status");
-        ExitCode::SUCCESS
+    fn save(&self, contents: &str) -> Result<(), ExitCode> {
+        save(&self.settings, contents.as_bytes())
+            .map_err(|error| failed(explain(&self.settings, error)))
     }
+}
+
+fn tell_service(action: &str) -> ExitCode {
+    let done = Command::new("systemctl").args([action, UNIT]).status();
+    if !done.is_ok_and(|status| status.success()) {
+        return failed(format!("saved, but systemctl {action} {UNIT} failed"));
+    }
+    println!("Saved. Look at it with: moblink-lend status");
+    ExitCode::SUCCESS
+}
+
+/// By a clock that nobody can set back
+fn is_due(written: Option<(Instant, State)>, now: Instant, state: State) -> bool {
+    written.is_none_or(|(at, last)| last != state || now.duration_since(at) >= REPORT_EVERY)
 }
 
 pub fn modems(as_json: bool) -> ExitCode {
@@ -248,11 +277,12 @@ pub fn modems(as_json: bool) -> ExitCode {
             .into_iter()
             .map(|device| {
                 json!({
+                    "name": device.name(),
                     "port": device.port,
                     "interface": device.interface,
                     "label": device.label,
                     "has_address": interfaces.iter().any(|interface| {
-                        interface.name == device.interface && !interface.addresses.is_empty()
+                        interface.belongs_to(&device) && !interface.addresses.is_empty()
                     }),
                     "in_all": device.kind == Kind::Modem,
                 })
@@ -265,7 +295,7 @@ pub fn modems(as_json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn candidates() -> Vec<super::modems::Device> {
+fn candidates() -> Vec<Device> {
     let mut devices = Sysfs::default().devices();
     devices.retain(|device| device.kind != Kind::Other);
     devices
@@ -275,8 +305,8 @@ fn list_modems() -> String {
     let mut text = String::new();
     for device in candidates() {
         text += &format!(
-            "  {:<12} {:<16} {}{}\n",
-            device.port.as_deref().unwrap_or("-"),
+            "  {:<18} {:<16} {}{}\n",
+            device.name(),
             device.interface,
             device.label,
             if device.kind == Kind::Modem {
@@ -292,20 +322,34 @@ fn list_modems() -> String {
     text
 }
 
-fn validate(contents: &[u8]) -> Result<Settings, SettingsError> {
+/// With LEND=off the modems don't matter. A port that holds something else now
+/// is no mistake in the settings: the others are lent, and the status says why
+/// this one isn't.
+fn validate(sysfs: &Sysfs, contents: &[u8]) -> Result<Settings, SettingsError> {
     let settings = settings::parse(contents)?;
-    if let Modems::List(line, names) = &settings.modems {
-        all_modems(names)
-            .map_err(|problem| SettingsError::at(*line, format!("MODEMS: {problem}")))?;
+    if settings.lend
+        && let Modems::List(line, names) = &settings.modems
+    {
+        let devices = sysfs.devices();
+        for name in names {
+            if let Some(Problem::Name(text)) = problem(sysfs, &devices, name) {
+                return Err(SettingsError::at(*line, format!("MODEMS: {text}")));
+            }
+        }
     }
     Ok(settings)
 }
 
-fn all_modems(names: &[String]) -> Result<(), String> {
-    let sysfs = Sysfs::default();
-    match refused(&sysfs, &sysfs.devices(), names) {
-        Some(name) => Err(format!("{name:?} is not a modem")),
-        None => Ok(()),
+fn warn_about_ports(settings: &Settings) {
+    if let Modems::List(_, names) = &settings.modems {
+        let sysfs = Sysfs::default();
+        let devices = sysfs.devices();
+        for problem in names
+            .iter()
+            .filter_map(|name| problem(&sysfs, &devices, name))
+        {
+            eprintln!("not lent now: {}", problem.text());
+        }
     }
 }
 
@@ -315,13 +359,31 @@ fn check_streams(streams: &str) -> Result<(), String> {
         .map_err(|problem| format!("streams: {problem}"))
 }
 
-fn check_modems(modems: &str) -> Result<(), String> {
-    match settings::parse_modems(0, modems.trim()) {
-        Ok(Modems::List(_, names)) => all_modems(&names),
-        Ok(Modems::All) => Ok(()),
-        Err(problem) => Err(problem),
+/// Turns what a person typed into names that stay right, for example an
+/// interface name into the port. One in `kept` may be for a modem that is
+/// unplugged while something else is in its port.
+fn name_modems(sysfs: &Sysfs, modems: &str, kept: &str) -> Result<String, String> {
+    let names = match settings::parse_modems(0, modems.trim()) {
+        Ok(Modems::List(_, names)) => names,
+        Ok(Modems::All) => return Ok("all".into()),
+        Err(problem) => return Err(format!("modems: {problem}")),
+    };
+    let devices = sysfs.devices();
+    let mut named: Vec<String> = vec![];
+    for typed in names {
+        let name = match meant(sysfs, &devices, &typed) {
+            Some(device) => device.name(),
+            None => match problem(sysfs, &devices, &typed) {
+                Some(Problem::Port(_)) if kept.split(' ').any(|name| name == typed) => typed,
+                Some(problem) => return Err(format!("modems: {}", problem.text())),
+                None => typed,
+            },
+        };
+        if !named.contains(&name) {
+            named.push(name);
+        }
     }
-    .map_err(|problem| format!("modems: {problem}"))
+    Ok(join(&named))
 }
 
 fn describe(settings: &Settings) -> String {
@@ -443,6 +505,7 @@ fn failed(problem: String) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::super::modems::tests::Tree;
     use super::*;
 
     #[test]
@@ -468,10 +531,107 @@ mod tests {
 
     #[test]
     fn loopback_is_never_a_modem() {
-        let error = validate(b"MODEMS=lo\n").err().unwrap();
+        let contents = b"LEND=on\nPASSWORD=x\nMODEMS=lo\n";
+        let error = validate(&Sysfs::default(), contents).err().unwrap();
         assert_eq!(
             error.to_string(),
-            "settings line 1: MODEMS: \"lo\" is not a modem"
+            "settings line 3: MODEMS: \"lo\" is not a modem"
         );
+    }
+
+    fn tree() -> Tree {
+        let tree = Tree::new();
+        tree.net("eth0", "", None);
+        tree.usb("wwan0", "3-1.2", "FM350-GL", "cdc_mbim", &[]);
+        tree.usb("usb0", "3-1.3", "Galaxy", "rndis_host", &[]);
+        tree.usb("wlan1", "3-1.4", "802.11ac", "rtw88_8822bu", &[]);
+        tree
+    }
+
+    #[test]
+    fn another_device_in_a_port_does_not_stop_the_others() {
+        let tree = tree();
+        let sysfs = tree.sysfs();
+        let wrong = |modems: &str| {
+            let contents = format!("LEND=on\nPASSWORD=x\nMODEMS=3-1.2 {modems}\n");
+            validate(&sysfs, contents.as_bytes())
+                .err()
+                .map(|error| error.to_string())
+        };
+        for fine in ["3-1.3@04e8:6863", "3-1.3@12d1:14dc", "3-1.4", "9-9"] {
+            assert_eq!(wrong(fine), None);
+        }
+        for (name, problem) in [
+            ("eth0", "\"eth0\" is not a modem"),
+            (
+                "usb0",
+                "\"usb0\" can become another device's name, write \"3-1.3@04e8:6863\"",
+            ),
+        ] {
+            let line = format!("settings line 3: MODEMS: {problem}");
+            assert_eq!(wrong(name), Some(line));
+        }
+    }
+
+    #[test]
+    fn setup_writes_names_that_stay_right() {
+        let tree = tree();
+        let sysfs = tree.sysfs();
+        let name = |typed: &str| name_modems(&sysfs, typed, "3-1.4");
+        assert_eq!(name(" all ").unwrap(), "all");
+        assert_eq!(name("wwan0 3-1.2 9-9").unwrap(), "3-1.2 9-9");
+        assert_eq!(name("usb0").unwrap(), "3-1.3@04e8:6863");
+        assert_eq!(name("3-1.3").unwrap(), "3-1.3@04e8:6863");
+        assert_eq!(name("3-1.4").unwrap(), "3-1.4");
+        assert_eq!(
+            name("wlan1").unwrap_err(),
+            "modems: \"wlan1\" is not a modem"
+        );
+        assert_eq!(
+            name_modems(&sysfs, "eth0", "eth0").unwrap_err(),
+            "modems: \"eth0\" is not a modem"
+        );
+        assert_eq!(
+            name_modems(&sysfs, "3-1.4", "all").unwrap_err(),
+            "modems: \"3-1.4\" holds no modem now"
+        );
+    }
+
+    #[test]
+    fn switching_off_always_works() {
+        let directory = std::env::temp_dir().join(format!("lend-{}", uuid::Uuid::new_v4()));
+        let files = Files {
+            settings: directory.join("settings"),
+            status: directory.join("status.json"),
+        };
+        let tree = tree();
+        let sysfs = tree.sysfs();
+        let read = || fs::read_to_string(&files.settings).unwrap();
+        for (settings, action) in [
+            ("PASSWORD=x\nMODEMS=eth0\n", "restart"),
+            ("PASSWORD=x\nMODEMS=wwan0\n", "restart"),
+            ("PASSWORD=x\nSTREAMS=studio.local\n", "stop"),
+        ] {
+            let on = format!("LEND=on\n{settings}");
+            files.save(&on).unwrap();
+            assert!(files.switch_file(&sysfs, true).is_err());
+            assert_eq!(read(), on);
+            assert_eq!(files.switch_file(&sysfs, false).unwrap(), action);
+            assert_eq!(read(), format!("LEND=off\n{settings}"));
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reports_come_every_two_seconds() {
+        let start = Instant::now();
+        let due = |millis, state| {
+            let now = start + Duration::from_millis(millis);
+            is_due(Some((start, State::Waiting)), now, state)
+        };
+        assert!(is_due(None, start, State::Waiting));
+        assert!(!due(1001, State::Waiting));
+        assert!(due(1999, State::Waiting));
+        assert!(due(1, State::Lending));
     }
 }

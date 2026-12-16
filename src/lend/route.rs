@@ -160,7 +160,7 @@ fn parse(message: &[u8], sequence: u32) -> Option<Option<Route>> {
 /// A way to a stream that isn't a modem.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Way {
-    pub interface: String,
+    pub interface: u32,
     pub wireless: bool,
     pub virtual_device: bool,
     pub route: Route,
@@ -225,26 +225,30 @@ mod tests {
 
     #[test]
     fn best_way_prefers_prefix_then_cable_then_metric() {
-        let way = |interface: &str, wireless, virtual_device, prefix, metric| Way {
-            interface: interface.into(),
+        const ETH0: u32 = 1;
+        const ETH1: u32 = 2;
+        const WLAN0: u32 = 3;
+        const WG0: u32 = 4;
+        let way = |interface, wireless, virtual_device, prefix, metric| Way {
+            interface,
             wireless,
             virtual_device,
             route: Route {
-                interface: Some(1),
+                interface: Some(interface),
                 local: false,
                 prefix,
                 metric,
             },
         };
-        let name = |ways| best(ways).unwrap().interface;
-        let eth0 = way("eth0", false, false, 0, 600);
-        let wlan0 = way("wlan0", true, false, 0, 100);
-        let tunnel = way("wg0", false, true, 0, 0);
-        assert_eq!(name(vec![wlan0.clone(), tunnel, eth0.clone()]), "eth0");
-        let near = way("wlan0", true, false, 24, 600);
-        assert_eq!(name(vec![eth0.clone(), near]), "wlan0");
-        let eth1 = way("eth1", false, false, 0, 100);
-        assert_eq!(name(vec![eth0, eth1]), "eth1");
+        let interface = |ways| best(ways).unwrap().interface;
+        let eth0 = way(ETH0, false, false, 0, 600);
+        let wlan0 = way(WLAN0, true, false, 0, 100);
+        let tunnel = way(WG0, false, true, 0, 0);
+        assert_eq!(interface(vec![wlan0.clone(), tunnel, eth0.clone()]), ETH0);
+        let near = way(WLAN0, true, false, 24, 600);
+        assert_eq!(interface(vec![eth0.clone(), near]), WLAN0);
+        let eth1 = way(ETH1, false, false, 0, 100);
+        assert_eq!(interface(vec![eth0, eth1]), ETH1);
         assert_eq!(best(vec![]), None);
     }
 }

@@ -30,7 +30,7 @@ mod linux {
             /// auto, or addresses separated by spaces
             #[arg(long)]
             streams: Option<String>,
-            /// all, or USB ports or interface names separated by spaces
+            /// all, or names from `moblink-lend modems` separated by spaces
             #[arg(long)]
             modems: Option<String>,
         },
