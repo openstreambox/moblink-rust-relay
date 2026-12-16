@@ -137,23 +137,33 @@ impl Files {
 
     /// Changes LEND and nothing else.
     pub fn switch(&self, on: bool) -> ExitCode {
-        match self.switch_file(&Sysfs::default(), on) {
-            Ok(action) => tell_service(action),
-            Err(code) => code,
+        self.switch_with(&Sysfs::default(), on, systemctl)
+    }
+
+    /// Switching off always ends the lending, also if the file can't be read
+    /// or written.
+    fn switch_with(&self, sysfs: &Sysfs, on: bool, service: impl Fn(&str) -> bool) -> ExitCode {
+        match self.switch_file(sysfs, on) {
+            Ok(action) => saved(action, service(action)),
+            Err(code) => {
+                if !on && service("stop") {
+                    eprintln!("the service is stopped, but the settings are not changed");
+                }
+                code
+            }
         }
     }
 
-    /// Returns what the service has to do after it. Switching off always
-    /// works, whatever else is wrong with the settings.
+    /// Returns what the service has to do after it.
     fn switch_file(&self, sysfs: &Sysfs, on: bool) -> Result<&'static str, ExitCode> {
-        let contents = match fs::read_to_string(&self.settings) {
+        let contents = match fs::read(&self.settings) {
             Ok(contents) => switched(&contents, on),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(failed("not set up, run: moblink-lend setup".into()));
             }
             Err(error) => return Err(failed(explain(&self.settings, error))),
         };
-        let action = match validate(sysfs, contents.as_bytes()) {
+        let action = match validate(sysfs, &contents) {
             Ok(settings) => {
                 if on {
                     warn_about_ports(&settings);
@@ -176,8 +186,13 @@ impl Files {
     /// Asks for what is missing. Empty answers keep what is set.
     pub fn setup(&self, streams: Option<String>, modems: Option<String>) -> ExitCode {
         match self.ask(streams, modems) {
-            Ok(contents) => match self.save(&contents) {
-                Ok(()) => tell_service("restart"),
+            Ok(contents) => match self.save(contents.as_bytes()) {
+                Ok(()) => {
+                    if let Ok(settings) = settings::parse(contents.as_bytes()) {
+                        warn_about_ports(&settings);
+                    }
+                    saved("restart", systemctl("restart"))
+                }
                 Err(code) => code,
             },
             Err(problem) => failed(problem),
@@ -256,15 +271,20 @@ impl Files {
         ))
     }
 
-    fn save(&self, contents: &str) -> Result<(), ExitCode> {
-        save(&self.settings, contents.as_bytes())
-            .map_err(|error| failed(explain(&self.settings, error)))
+    fn save(&self, contents: &[u8]) -> Result<(), ExitCode> {
+        save(&self.settings, contents).map_err(|error| failed(explain(&self.settings, error)))
     }
 }
 
-fn tell_service(action: &str) -> ExitCode {
-    let done = Command::new("systemctl").args([action, UNIT]).status();
-    if !done.is_ok_and(|status| status.success()) {
+fn systemctl(action: &str) -> bool {
+    Command::new("systemctl")
+        .args([action, UNIT])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn saved(action: &str, done: bool) -> ExitCode {
+    if !done {
         return failed(format!("saved, but systemctl {action} {UNIT} failed"));
     }
     println!("Saved. Look at it with: moblink-lend status");
@@ -366,8 +386,8 @@ fn check_streams(streams: &str) -> Result<(), String> {
 }
 
 /// Turns what a person typed into names that stay right, for example an
-/// interface name into the port. One in `kept` may be for a modem that is
-/// unplugged while something else is in its port.
+/// interface name into the port. Those in `kept` stay as they are: the modem
+/// can be unplugged now, with something else in its port.
 fn name_modems(sysfs: &Sysfs, modems: &str, kept: &str) -> Result<String, String> {
     let names = match settings::parse_modems(0, modems.trim()) {
         Ok(Modems::List(_, names)) => names,
@@ -377,10 +397,11 @@ fn name_modems(sysfs: &Sysfs, modems: &str, kept: &str) -> Result<String, String
     let devices = sysfs.devices();
     let mut named: Vec<String> = vec![];
     for typed in names {
-        let name = match meant(sysfs, &devices, &typed) {
+        let is_kept = kept.split(' ').any(|name| name == typed);
+        let name = match meant(sysfs, &devices, &typed).filter(|_| !is_kept) {
             Some(device) => device.name(),
             None => match problem(sysfs, &devices, &typed) {
-                Some(Problem::Port(_)) if kept.split(' ').any(|name| name == typed) => typed,
+                Some(Problem::Port(_)) if is_kept => typed,
                 Some(problem) => return Err(format!("modems: {}", problem.text())),
                 None => typed,
             },
@@ -403,23 +424,27 @@ fn describe(settings: &Settings) -> String {
     }
 }
 
-fn switched(contents: &str, on: bool) -> String {
-    let line = format!("LEND={}", if on { "on" } else { "off" });
+/// Works on bytes: the rest of the file may be anything.
+fn switched(contents: &[u8], on: bool) -> Vec<u8> {
+    let line: &[u8] = if on { b"LEND=on\n" } else { b"LEND=off\n" };
     let mut found = false;
-    let mut lines: Vec<&str> = contents
-        .lines()
-        .map(|old| {
-            let is_key = old
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "LEND");
-            found |= is_key;
-            if is_key { line.as_str() } else { old }
-        })
-        .collect();
-    if !found {
-        lines.push(&line);
+    let mut switched = vec![];
+    for old in contents.split_inclusive(|byte| *byte == b'\n') {
+        let key = old.split(|byte| *byte == b'=').next().unwrap_or(old);
+        if key.len() < old.len() && key.trim_ascii() == b"LEND" {
+            found = true;
+            switched.extend(line);
+        } else {
+            switched.extend(old);
+        }
     }
-    lines.join("\n") + "\n"
+    if !found {
+        if !switched.is_empty() && !switched.ends_with(b"\n") {
+            switched.push(b'\n');
+        }
+        switched.extend(line);
+    }
+    switched
 }
 
 /// Only root may read it, from the first moment on.
@@ -516,12 +541,17 @@ mod tests {
 
     #[test]
     fn switching_touches_one_line() {
-        let contents = "# mine\nLEND = on\nPASSWORD=a=LEND=on\n";
+        let switched = |contents: &[u8], on| switched(contents, on);
         assert_eq!(
-            switched(contents, false),
-            "# mine\nLEND=off\nPASSWORD=a=LEND=on\n"
+            switched(b"# mine\nLEND = on\nPASSWORD=a=LEND=on\n", false),
+            b"# mine\nLEND=off\nPASSWORD=a=LEND=on\n"
         );
-        assert_eq!(switched("PASSWORD=x\n", true), "PASSWORD=x\nLEND=on\n");
+        assert_eq!(switched(b"PASSWORD=x\n", true), b"PASSWORD=x\nLEND=on\n");
+        assert_eq!(
+            switched(b"LEND\nA=\xff", false),
+            b"LEND\nA=\xff\nLEND=off\n"
+        );
+        assert_eq!(switched(b"", false), b"LEND=off\n");
     }
 
     #[test]
@@ -589,6 +619,12 @@ mod tests {
         assert_eq!(name("usb0").unwrap(), "3-1.3@04e8:6863");
         assert_eq!(name("3-1.3").unwrap(), "3-1.3@04e8:6863");
         assert_eq!(name("3-1.4").unwrap(), "3-1.4");
+        // Something else is in the modem's port, and only the password is new.
+        assert_eq!(name_modems(&sysfs, "3-1.3", "3-1.3").unwrap(), "3-1.3");
+        assert_eq!(
+            name_modems(&sysfs, "usb0", "usb0").unwrap_err(),
+            "modems: \"usb0\" can become another device's name, write \"3-1.3@04e8:6863\""
+        );
         assert_eq!(
             name("wlan1").unwrap_err(),
             "modems: \"wlan1\" is not a modem"
@@ -611,20 +647,36 @@ mod tests {
             status: directory.join("status.json"),
         };
         let tree = tree();
-        let sysfs = tree.sysfs();
-        let read = || fs::read_to_string(&files.settings).unwrap();
+        let switch = |on| {
+            let asked = std::cell::RefCell::new(vec![]);
+            let code = files.switch_with(&tree.sysfs(), on, |action| {
+                asked.borrow_mut().push(action.to_string());
+                true
+            });
+            (code == ExitCode::SUCCESS, asked.into_inner().join(" "))
+        };
+        let yes = |action: &str| (true, action.to_string());
+        let no = |action: &str| (false, action.to_string());
         for (settings, action) in [
-            ("PASSWORD=x\nMODEMS=eth0\n", "restart"),
-            ("PASSWORD=x\nMODEMS=wwan0\n", "restart"),
-            ("PASSWORD=x\nSTREAMS=studio.local\n", "stop"),
+            (&b"PASSWORD=x\nMODEMS=eth0\n"[..], "restart"),
+            (b"PASSWORD=x\nMODEMS=wwan0\n", "restart"),
+            (b"PASSWORD=x\nSTREAMS=studio.local\n", "stop"),
+            (b"PASSWORD=\xff\n", "stop"),
         ] {
-            let on = format!("LEND=on\n{settings}");
+            let on = [b"LEND=on\n", settings].concat();
             files.save(&on).unwrap();
-            assert!(files.switch_file(&sysfs, true).is_err());
-            assert_eq!(read(), on);
-            assert_eq!(files.switch_file(&sysfs, false).unwrap(), action);
-            assert_eq!(read(), format!("LEND=off\n{settings}"));
+            assert_eq!(switch(true), no(""));
+            assert_eq!(fs::read(&files.settings).unwrap(), on);
+            assert_eq!(switch(false), yes(action));
+            let off = [b"LEND=off\n", settings].concat();
+            assert_eq!(fs::read(&files.settings).unwrap(), off);
         }
+        // No file, and one that can't be read
+        fs::remove_file(&files.settings).unwrap();
+        assert_eq!(switch(false), no("stop"));
+        assert_eq!(switch(true), no(""));
+        fs::create_dir(&files.settings).unwrap();
+        assert_eq!(switch(false), no("stop"));
         fs::remove_dir_all(directory).unwrap();
     }
 

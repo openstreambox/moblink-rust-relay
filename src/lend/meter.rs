@@ -77,6 +77,7 @@ impl Meter {
     /// What went through before says nothing about the next login.
     fn logged_out(&mut self) {
         self.samples.clear();
+        self.unanswered_since = None;
         self.connected_since = None;
         self.carrying_since = None;
     }
@@ -95,10 +96,13 @@ impl Meter {
             self.unanswered_since = None;
         }
         if sent {
-            self.last_sent = Some(now);
-            if !replied {
-                self.unanswered_since.get_or_insert(now);
+            let paused = self
+                .last_sent
+                .is_none_or(|at| now.duration_since(at) >= WINDOW);
+            if !replied && (paused || self.unanswered_since.is_none()) {
+                self.unanswered_since = Some(now);
             }
+            self.last_sent = Some(now);
         }
         self.samples.push_back((now, self.total()));
         while self
@@ -282,6 +286,25 @@ mod tests {
         // The stream ends
         assert_eq!(run.run(20, 0, 0), LinkState::Connected);
         assert_eq!(run.link().up_kbps, 0);
+    }
+
+    #[test]
+    fn every_login_and_every_start_gets_its_ten_seconds() {
+        let mut run = Run::new();
+        assert_eq!(run.run(11, 2000, 0), LinkState::NoReply);
+        run.login.connected = false;
+        assert_eq!(run.run(1, 0, 0), LinkState::Connecting);
+        run.login.connected = true;
+        assert_eq!(run.run(10, 2000, 0), LinkState::Connected);
+        assert_eq!(run.run(1, 2000, 0), LinkState::NoReply);
+        run.meter.relay_replaced();
+        run.traffic = Traffic::default();
+        assert_eq!(run.run(10, 2000, 0), LinkState::Connected);
+        assert_eq!(run.run(1, 2000, 0), LinkState::NoReply);
+        // The stream ends and starts again later.
+        assert_eq!(run.run(10, 0, 0), LinkState::Connected);
+        assert_eq!(run.run(10, 2000, 0), LinkState::Connected);
+        assert_eq!(run.run(1, 2000, 0), LinkState::NoReply);
     }
 
     #[test]

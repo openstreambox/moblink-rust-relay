@@ -72,9 +72,10 @@ pub struct StreamPath {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamWay {
     pub end: End,
-    /// Tied to the interface. If that goes away, the relay stops instead of
-    /// going on through whatever is left, which could be a modem.
-    pub bound: bool,
+    /// Nothing of the stream ever goes out through another interface, which
+    /// could be a modem. This is about what comes in: replies may arrive at
+    /// another one.
+    pub shared: bool,
 }
 
 pub struct Plan {
@@ -214,9 +215,9 @@ impl<R: Routing> Network<'_, R> {
                 continue;
             };
             // It can be an Ethernet adapter, and then leads to its network. A
-            // phone nobody wants to lend would offer its internet.
-            let only_as_gateway = device.kind == Kind::MaybeModem && route.prefix == 0;
-            if !route.local && !only_as_gateway {
+            // phone nobody wants to lend leads further, through its internet.
+            let leads_there = device.kind != Kind::MaybeModem || self.is_next_to(&end, stream);
+            if !route.local && leads_there {
                 ways.push(Way {
                     interface: end.index,
                     wireless: self.sysfs.is_wireless(&device.interface),
@@ -233,9 +234,16 @@ impl<R: Routing> Network<'_, R> {
         let device = self.devices.iter().find(|d| d.index == Some(index))?;
         let end = self.end(device)?;
         Some(StreamWay {
-            bound: Some(index) != plain || !self.is_twice_on_its_network(&end, lent),
+            shared: Some(index) == plain && self.is_twice_on_its_network(&end, lent),
             end,
         })
+    }
+
+    /// On the interface's own network, without a gateway.
+    fn is_next_to(&self, end: &End, stream: Ipv4Addr) -> bool {
+        self.interfaces
+            .iter()
+            .any(|interface| interface.index == end.index && interface.has_neighbour(stream))
     }
 
     /// Cable and Wi-Fi on the same network. The kernel answers for either
@@ -407,15 +415,15 @@ mod tests {
 
     fn way(plan: Plan) -> Option<(String, bool)> {
         let way = plan.streams[0].way.clone()?;
-        Some((way.end.interface, way.bound))
+        Some((way.end.interface, way.shared))
     }
 
     fn tied(interface: &str) -> Option<(String, bool)> {
-        Some((interface.to_string(), true))
+        Some((interface.to_string(), false))
     }
 
-    fn free(interface: &str) -> Option<(String, bool)> {
-        Some((interface.to_string(), false))
+    fn shared(interface: &str) -> Option<(String, bool)> {
+        Some((interface.to_string(), true))
     }
 
     #[test]
@@ -447,7 +455,7 @@ mod tests {
         let with = |interfaces: &[Interface], fake: &mut Fake| {
             way(plan(&tree, interfaces.to_vec(), fake, Modems::All))
         };
-        assert_eq!(with(&interfaces, &mut fake), free("eth0"));
+        assert_eq!(with(&interfaces, &mut fake), shared("eth0"));
         // The normal way leads into the modem, so there is no choice.
         fake.plain = Some(route(MODEM, 0, 50));
         assert_eq!(with(&interfaces, &mut fake), tied("eth0"));
@@ -499,7 +507,19 @@ mod tests {
         assert_eq!(with(&mut fake, Modems::All), None);
         fake.through.push((ETH0, 0, 600));
         assert_eq!(with(&mut fake, Modems::All), tied("eth0"));
-        // As an Ethernet adapter on the network of the stream it is fine,
+        // A route for just this stream is no better
+        fake.through[0].1 = 32;
+        assert_eq!(with(&mut fake, Modems::All), tied("eth0"));
+        // not even if the box is on the network of the stream with another one.
+        let mut near = interfaces.clone();
+        near[1] = interface("eth0", ETH0, "203.0.113.6", "255.255.255.0");
+        let near = plan(&tree, near, &mut fake, Modems::All);
+        assert_eq!(way(near), tied("eth0"));
+        // As an Ethernet adapter on that network it is fine,
+        let near = interface("usb0", PHONE, "203.0.113.5", "255.255.255.0");
+        let last = interfaces.len() - 1;
+        interfaces[last] = near;
+        let with = |fake: &mut Fake, modems| way(plan(&tree, interfaces.clone(), fake, modems));
         fake.through[0].1 = 24;
         assert_eq!(with(&mut fake, Modems::All), tied("usb0"));
         // unless it is lent.

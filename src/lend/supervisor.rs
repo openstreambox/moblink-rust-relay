@@ -18,7 +18,7 @@ use super::plan::{End, Interface, Network, Slot, StreamPath, StreamWay, discover
 use super::route::Routes;
 use super::settings::{Settings, Streams};
 use super::status::{LinkState, Modem, Report, State, Stream, StreamProblem, unix_time};
-use crate::relay::Relay;
+use crate::relay::{Relay, StreamerDevice};
 use crate::utils::MDNS_SERVICE_TYPE;
 
 /// There while the box sends its own stream, see moblink-lend-pause.service.
@@ -165,7 +165,11 @@ impl Supervisor {
                 relay
                     .set_bind_devices(
                         Some(path.modem.index),
-                        path.way.bound.then_some(path.way.end.index),
+                        Some(if path.way.shared {
+                            StreamerDevice::SendOnly(path.way.end.index)
+                        } else {
+                            StreamerDevice::Only(path.way.end.index)
+                        }),
                     )
                     .await;
                 relay
