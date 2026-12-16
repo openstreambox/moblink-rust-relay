@@ -527,13 +527,27 @@ impl RelayInner {
 
         self.relay_to_destination = Some(tokio::spawn(async move {
             let mut buf = [0; 2048];
+            let mut failing = false;
             loop {
                 let (size, remote_addr) = streamer_socket.recv_from(&mut buf).await?;
-                destination_socket
-                    .send_to(&buf[..size], &destination_addr)
-                    .await?;
+                // Before sending: the return path's timeout has to run even if
+                // not a single packet gets out.
                 if streamer_address.lock().await.replace(remote_addr).is_none() {
                     first_packet.notify_one();
+                }
+                // An uplink can be away for a moment. Giving up here would leave
+                // a relay that is connected and carries nothing.
+                match destination_socket
+                    .send_to(&buf[..size], &destination_addr)
+                    .await
+                {
+                    Ok(_) => failing = false,
+                    Err(error) => {
+                        if !failing {
+                            info!("(relay_to_destination) Failed with error: {}", error);
+                        }
+                        failing = true;
+                    }
                 }
             }
         }));
@@ -884,6 +898,66 @@ mod connection_tests {
         // Keep the TCP connection open but never read/respond to WebSocket pings.
         sleep(Duration::from_secs(47)).await;
         wait_state(&relay, false, false).await;
+        relay.stop().await;
+    }
+
+    async fn start_tunnel(server: &mut WebSocketStream<TcpStream>, destination: SocketAddr) -> u16 {
+        let request = MessageToRelay::Request(MessageRequest {
+            id: 1,
+            data: MessageRequestData::StartTunnel(StartTunnelRequest {
+                address: destination.ip().to_string(),
+                port: destination.port(),
+            }),
+        });
+        server
+            .send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Message::Text(text) = server.next().await.unwrap().unwrap()
+                    && let Ok(MessageToStreamer::Response(response)) = serde_json::from_str(&text)
+                    && let ResponseData::StartTunnel(data) = response.data
+                {
+                    break data.port;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tunnel_whose_first_packet_cannot_be_sent_is_torn_down() {
+        let (relay, mut server, _listener) = pair().await;
+        relay.set_bind_address("127.0.0.1".into()).await;
+        identify(&mut server, MoblinkResult::Ok(Present {})).await;
+        wait_state(&relay, true, false).await;
+        // Refused on every system: the socket isn't allowed to broadcast.
+        let port = start_tunnel(&mut server, "255.255.255.255:5000".parse().unwrap()).await;
+        let streamer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        streamer.send_to(b"x", ("127.0.0.1", port)).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !relay
+                .inner
+                .lock()
+                .await
+                .relay_to_destination
+                .as_ref()
+                .unwrap()
+                .is_finished()
+        );
+        // Nothing came back for 30 seconds, so the relay logs in again.
+        timeout(Duration::from_secs(33), async {
+            while relay.connection_status().connected {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
         relay.stop().await;
     }
 
