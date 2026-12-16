@@ -153,18 +153,24 @@ impl Files {
             }
             Err(error) => return Err(failed(explain(&self.settings, error))),
         };
-        let wrong = validate(sysfs, contents.as_bytes())
-            .inspect(warn_about_ports)
-            .err();
-        if let Some(error) = &wrong {
-            eprintln!("{error}");
-            if on {
-                return Err(ExitCode::from(WRONG_SETTINGS));
+        let action = match validate(sysfs, contents.as_bytes()) {
+            Ok(settings) => {
+                if on {
+                    warn_about_ports(&settings);
+                }
+                "restart"
             }
-        }
+            Err(error) => {
+                eprintln!("{error}");
+                if on {
+                    return Err(ExitCode::from(WRONG_SETTINGS));
+                }
+                // It wouldn't start with them.
+                "stop"
+            }
+        };
         self.save(&contents)?;
-        // It wouldn't start with them.
-        Ok(if wrong.is_some() { "stop" } else { "restart" })
+        Ok(action)
     }
 
     /// Asks for what is missing. Empty answers keep what is set.
