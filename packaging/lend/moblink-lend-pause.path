@@ -1,0 +1,5 @@
+[Unit]
+Description=Notice when this box sends its own stream
+
+[Path]
+PathExists=/run/ceralive/streaming

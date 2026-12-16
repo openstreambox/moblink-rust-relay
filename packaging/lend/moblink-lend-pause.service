@@ -1,0 +1,7 @@
+[Unit]
+Description=Pause modem lending while this box sends its own stream
+
+[Service]
+# Only root can see the marker of the stream, so this one passes it on.
+RuntimeDirectory=moblink-lend-pause
+ExecStart=/bin/sh -c 'while [ -e /run/ceralive/streaming ]; do sleep 1; done'

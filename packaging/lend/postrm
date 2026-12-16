@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove | purge)
+        rm -rf /run/moblink-lend
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+            systemctl reset-failed 'moblink-lend*' || true
+        fi
+        ;;
+esac
+if [ "$1" = purge ]; then
+    rm -rf /data/moblink-lend
+    if getent passwd moblink-lend >/dev/null; then
+        userdel moblink-lend
+    fi
+fi
