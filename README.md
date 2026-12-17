@@ -130,6 +130,13 @@ The runtime status file is rewritten whenever relays or streamers change. It con
 
 `moblink-lend` is for a box whose modems should help a stream that runs somewhere else. It is a systemd service with one settings file, packaged as `moblink-lend_*.deb` for arm64 and amd64.
 
+To the stream, `moblink-lend` is a normal Moblink relay. The difference is what runs on the box:
+
+- `moblink-relay-service` offers every network interface it finds unless you filter them. On the stream's own network that includes the cable or Wi-Fi the stream already uses. It binds to their addresses, leaves routing and startup to you, and reports whether it is connected.
+- `moblink-lend` offers only modems. It ties each relay to its modem without touching the routes, starts with the box, pauses while the box sends its own stream, and reports per modem whether data came back.
+
+Use `moblink-relay-service` to pass on any interface, and `moblink-lend` to leave a box's modems ready for somebody else's stream.
+
 ```bash
 sudo apt install ./moblink-lend_*_arm64.deb
 sudo moblink-lend setup
