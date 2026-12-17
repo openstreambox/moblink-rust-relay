@@ -5,6 +5,7 @@ use super::modems::{Device, Kind, Sysfs, problem, select};
 use super::route::{INTERNET, Route, Routes, Way, best};
 use super::settings::{Modems, Streams};
 use super::status::{Found, LinkState};
+use crate::relay::StreamerDevice;
 
 const MAX_DISCOVERED: usize = 8;
 
@@ -73,9 +74,8 @@ pub struct StreamPath {
 pub struct StreamWay {
     pub end: End,
     /// Nothing of the stream ever goes out through another interface, which
-    /// could be a modem. This is about what comes in: replies may arrive at
-    /// another one.
-    pub shared: bool,
+    /// could be a modem. What this leaves open is where replies come in.
+    pub tie: StreamerDevice,
 }
 
 pub struct Plan {
@@ -233,10 +233,18 @@ impl<R: Routing> Network<'_, R> {
             .or_else(|| best(ways).map(|way| way.interface))?;
         let device = self.devices.iter().find(|d| d.index == Some(index))?;
         let end = self.end(device)?;
-        Some(StreamWay {
-            shared: Some(index) == plain && self.is_twice_on_its_network(&end, lent),
-            end,
-        })
+        let tie = if self.is_twice_on_its_network(&end, lent) {
+            StreamerDevice::SendOnly {
+                device: index,
+                // Without the tie the login would go out through the modem. With
+                // it, a login that is answered at the other interface only
+                // doesn't come through, and the link stays at connecting.
+                tied_websocket: Some(index) != plain,
+            }
+        } else {
+            StreamerDevice::Only(index)
+        };
+        Some(StreamWay { end, tie })
     }
 
     /// On the interface's own network, without a gateway.
@@ -336,6 +344,7 @@ mod tests {
     const ETH0: u32 = 2;
     const WLAN0: u32 = 3;
     const MODEM: u32 = 7;
+    const PHONE: u32 = 8;
 
     /// The kernel's answers for a destination: the normal one, and those of
     /// each interface.
@@ -413,17 +422,30 @@ mod tests {
         )
     }
 
-    fn way(plan: Plan) -> Option<(String, bool)> {
+    fn way(plan: Plan) -> Option<(String, StreamerDevice)> {
         let way = plan.streams[0].way.clone()?;
-        Some((way.end.interface, way.shared))
+        Some((way.end.interface, way.tie))
     }
 
-    fn tied(interface: &str) -> Option<(String, bool)> {
-        Some((interface.to_string(), false))
+    fn tied(interface: &str) -> Option<(String, StreamerDevice)> {
+        let index = match interface {
+            "eth0" => ETH0,
+            "wlan0" => WLAN0,
+            _ => PHONE,
+        };
+        Some((interface.to_string(), StreamerDevice::Only(index)))
     }
 
-    fn shared(interface: &str) -> Option<(String, bool)> {
-        Some((interface.to_string(), true))
+    /// Replies may come in at the other interface.
+    fn shared(tied_websocket: bool) -> Option<(String, StreamerDevice)> {
+        let device = ETH0;
+        Some((
+            "eth0".to_string(),
+            StreamerDevice::SendOnly {
+                device,
+                tied_websocket,
+            },
+        ))
     }
 
     #[test]
@@ -455,10 +477,10 @@ mod tests {
         let with = |interfaces: &[Interface], fake: &mut Fake| {
             way(plan(&tree, interfaces.to_vec(), fake, Modems::All))
         };
-        assert_eq!(with(&interfaces, &mut fake), shared("eth0"));
-        // The normal way leads into the modem, so there is no choice.
+        assert_eq!(with(&interfaces, &mut fake), shared(false));
+        // The normal way leads into the modem, so the login needs the tie.
         fake.plain = Some(route(MODEM, 0, 50));
-        assert_eq!(with(&interfaces, &mut fake), tied("eth0"));
+        assert_eq!(with(&interfaces, &mut fake), shared(true));
         // A modem with the addresses of the own network isn't on it.
         fake.plain = Some(route(ETH0, 24, 100));
         interfaces[2] = interface("wlan0", WLAN0, "198.18.0.6", "255.255.255.0");
@@ -493,7 +515,6 @@ mod tests {
 
     #[test]
     fn a_phone_is_no_gateway_to_the_stream() {
-        const PHONE: u32 = 8;
         let tree = tree();
         tree.usb("usb0", "3-1.3", "Galaxy", "rndis_host", &[]);
         tree.index("usb0", PHONE);

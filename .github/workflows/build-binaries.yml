@@ -168,6 +168,7 @@ jobs:
           # Modules do not autoload from inside a user namespace. Without
           # numdummies=0 loading the driver would create dummy0 on the host.
           sudo modprobe dummy numdummies=0
+          sudo modprobe veth
           cargo +$TOOLCHAIN test --locked --test netns_failures --no-run
           MOBLINK_TEST_NETNS=1 unshare --map-root-user --net -- \
             sh -c "ip link set lo up && exec cargo +$TOOLCHAIN test --locked --offline --test netns_failures -- --ignored"

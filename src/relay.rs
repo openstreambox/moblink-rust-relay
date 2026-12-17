@@ -46,8 +46,14 @@ pub enum StreamerDevice {
     Only(u32),
     /// The tunnel sends through no other device, but packets may come in at any
     /// of them. For two devices on one network, where the other side can answer
-    /// to either. The WebSocket follows the routing table.
-    SendOnly(u32),
+    /// to either.
+    SendOnly {
+        device: u32,
+        /// The WebSocket goes through the device in both directions, for a
+        /// routing table that leads elsewhere. Otherwise it follows the table:
+        /// the kernel can't tie only the sending of TCP.
+        tied_websocket: bool,
+    },
 }
 
 /// What the tunnel carried since the relay was created, in both directions.
@@ -537,7 +543,9 @@ impl RelayInner {
         let streamer_socket = create_dual_stack_udp_socket(local_bind_addr_for_streamer).await?;
         match self.streamer_device {
             Some(StreamerDevice::Only(device)) => bind_device(&streamer_socket, device)?,
-            Some(StreamerDevice::SendOnly(device)) => send_through(&streamer_socket, device)?,
+            Some(StreamerDevice::SendOnly { device, .. }) => {
+                send_through(&streamer_socket, device)?
+            }
             None => {}
         }
         let streamer_port = streamer_socket.local_addr()?.port();
@@ -1079,7 +1087,13 @@ mod connection_tests {
     #[tokio::test]
     async fn bound_devices_carry_and_count_traffic() {
         carries_and_counts_traffic(StreamerDevice::Only(LOOPBACK)).await;
-        carries_and_counts_traffic(StreamerDevice::SendOnly(LOOPBACK)).await;
+        for tied_websocket in [false, true] {
+            carries_and_counts_traffic(StreamerDevice::SendOnly {
+                device: LOOPBACK,
+                tied_websocket,
+            })
+            .await;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1151,16 +1165,24 @@ mod connection_tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn send_only(device: u32) -> StreamerDevice {
+        StreamerDevice::SendOnly {
+            device,
+            tied_websocket: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn no_tunnel_without_its_devices() {
         for (destination, streamer) in [
             (Some(NO_DEVICE), None),
             (None, Some(StreamerDevice::Only(NO_DEVICE))),
-            (None, Some(StreamerDevice::SendOnly(NO_DEVICE))),
+            (None, Some(send_only(NO_DEVICE))),
             // To the kernel this means: not tied to any
             (Some(0), None),
             (None, Some(StreamerDevice::Only(0))),
-            (None, Some(StreamerDevice::SendOnly(0))),
+            (None, Some(send_only(0))),
         ] {
             let (relay, mut server, _listener) = pair().await;
             relay.set_bind_address("127.0.0.1".into()).await;
@@ -1197,18 +1219,27 @@ mod connection_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = url::Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
         for device in [NO_DEVICE, 0] {
-            // Nobody accepts here, so without the device check this would hang.
-            let connecting = connect_to_streamer(&url, Some(StreamerDevice::Only(device)));
-            let error = timeout(Duration::from_secs(3), connecting)
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert!(error.to_string().contains("No such device"), "{error}");
+            for tied in [
+                StreamerDevice::Only(device),
+                StreamerDevice::SendOnly {
+                    device,
+                    tied_websocket: true,
+                },
+            ] {
+                // Nobody accepts here, so without the device check this would
+                // hang.
+                let connecting = connect_to_streamer(&url, Some(tied));
+                let error = timeout(Duration::from_secs(3), connecting)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert!(error.to_string().contains("No such device"), "{error}");
+            }
         }
         // Tied for sending, it may be connected through any device.
         let connected = async {
             tokio::join!(
-                connect_to_streamer(&url, Some(StreamerDevice::SendOnly(NO_DEVICE))),
+                connect_to_streamer(&url, Some(send_only(NO_DEVICE))),
                 async { accept_async(listener.accept().await.unwrap().0).await }
             )
         };
@@ -1494,7 +1525,14 @@ async fn connect_to_streamer(
     url: &url::Url,
     device: Option<StreamerDevice>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, AnyError> {
-    let Some(StreamerDevice::Only(device)) = device else {
+    let Some(
+        StreamerDevice::Only(device)
+        | StreamerDevice::SendOnly {
+            device,
+            tied_websocket: true,
+        },
+    ) = device
+    else {
         return Ok(connect_async(url.to_string()).await?.0);
     };
     let host = url.host_str().ok_or("Streamer URL has no host")?;

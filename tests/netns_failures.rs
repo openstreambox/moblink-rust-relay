@@ -18,6 +18,9 @@
 //! receiver stay on loopback. The tests check that tagged probes do not reach
 //! the receiver while the uplink address is gone, that the relay keeps
 //! running, and that traffic flows again within a bound after it returns.
+//!
+//! The last test has the relay and the streamer in network namespaces of their
+//! own, with two veth pairs between them. It needs `modprobe veth` beforehand.
 
 mod common;
 
@@ -29,7 +32,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::*;
-use tokio::time::{sleep, Instant};
+use moblink_rust::relay::{Relay, StreamerDevice};
+use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
 
 fn ip(args: &[&str]) {
@@ -268,4 +273,144 @@ async fn uplink_interface_removed_and_replugged() {
     .await;
     eprintln!("interface replugged, traffic again after {recovery:?}");
     assert!(relay.is_running());
+}
+
+/// A network namespace. The test runs on one thread, so whatever it opens or
+/// runs belongs to the namespace it entered last.
+struct Netns(File);
+
+impl Netns {
+    fn new() -> Self {
+        // SAFETY: changes the network namespace of this thread only.
+        let result = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(result, 0, "unshare: {}", std::io::Error::last_os_error());
+        ip(&["link", "set", "lo", "up"]);
+        Self(File::open("/proc/thread-self/ns/net").expect("open the new network namespace"))
+    }
+
+    fn enter(&self) {
+        // SAFETY: the descriptor is open, and only this thread changes over.
+        let result = unsafe { libc::setns(self.0.as_raw_fd(), libc::CLONE_NEWNET) };
+        assert_eq!(result, 0, "setns: {}", std::io::Error::last_os_error());
+    }
+}
+
+const RELAY: &str = "198.51.100.1";
+const STREAMER: &str = "198.51.100.10";
+
+/// Two devices on the streamer's network, like a cable and Wi-Fi. The streamer
+/// starts to answer to the other one, as it does once that one has answered
+/// its ARP request. Returns whether the tunnel and the login live on.
+async fn after_the_replies_moved(
+    streamer_device: fn(u32) -> StreamerDevice,
+    routed_elsewhere: bool,
+) -> (bool, bool) {
+    let streamer_side = Netns::new();
+    let relay_side = Netns::new();
+    // The device to send through, the other one, and one that leads nowhere.
+    ip(&["link", "add", "mlt1", "type", "veth", "peer", "mlt3"]);
+    ip(&["link", "add", "mlt2", "type", "veth", "peer", "mlt4"]);
+    ip(&["link", "add", "mlt5", "type", "dummy"]);
+    for name in ["all", "default", "mlt1", "mlt2"] {
+        std::fs::write(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"), "0")
+            .expect("accept packets at any device");
+    }
+    for name in ["mlt3", "mlt4"] {
+        let fd = format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            streamer_side.0.as_raw_fd()
+        );
+        ip(&["link", "set", name, "netns", &fd]);
+    }
+    let address = format!("{RELAY}/24");
+    ip(&["addr", "add", &address, "dev", "mlt1"]);
+    for name in ["mlt1", "mlt2", "mlt5"] {
+        ip(&["link", "set", name, "up"]);
+    }
+    if routed_elsewhere {
+        ip(&["route", "add", STREAMER, "dev", "mlt5", "src", RELAY]);
+    }
+    let index = interface_index("mlt1");
+
+    streamer_side.enter();
+    ip(&["addr", "add", &format!("{STREAMER}/32"), "dev", "mlt3"]);
+    for name in ["mlt3", "mlt4"] {
+        ip(&["link", "set", name, "up"]);
+    }
+    let answer_to = |name: &str| {
+        ip(&["route", "replace", RELAY, "dev", name, "src", STREAMER]);
+    };
+    answer_to("mlt3");
+    let mut moblin = FakeMoblin::bind(format!("{STREAMER}:0").parse().unwrap()).await;
+    let udp = UdpSocket::bind(format!("{STREAMER}:0")).await.unwrap();
+
+    relay_side.enter();
+    let receiver = EchoReceiver::bind("127.0.0.1:0").await;
+    let relay = Relay::new();
+    relay
+        .set_bind_devices(None, Some(streamer_device(index)))
+        .await;
+    relay
+        .setup(
+            format!("ws://{}", moblin.addr),
+            PASSWORD.to_string(),
+            Uuid::new_v4(),
+            "two devices".to_string(),
+            |_| {},
+            None,
+        )
+        .await;
+    relay.start().await;
+    let mut session = moblin.next_session(Duration::from_secs(5)).await;
+    let port = session.start_tunnel(receiver.addr).await;
+    assert!(echoes(&udp, port, b"before").await);
+
+    streamer_side.enter();
+    answer_to("mlt4");
+    relay_side.enter();
+    let tunnel = echoes(&udp, port, b"after").await;
+    let login = session.is_answered().await;
+    relay.stop().await;
+    (tunnel, login)
+}
+
+fn interface_index(name: &str) -> u32 {
+    let name = std::ffi::CString::new(name).unwrap();
+    // SAFETY: the name is a valid C string.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    assert_ne!(index, 0, "no interface {name:?}");
+    index
+}
+
+async fn echoes(udp: &UdpSocket, relay_port: u16, payload: &[u8]) -> bool {
+    udp.send_to(payload, (RELAY, relay_port)).await.unwrap();
+    let mut buf = [0; 2048];
+    matches!(
+        timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await,
+        Ok(Ok((size, _))) if &buf[..size] == payload
+    )
+}
+
+/// What `SendOnly` is for, and what `Only` can't do.
+#[tokio::test]
+#[ignore = "needs a private network namespace, see the file header"]
+async fn the_streamer_answers_to_the_other_device() {
+    require_private_netns();
+    let only = after_the_replies_moved(StreamerDevice::Only, false).await;
+    assert_eq!(only, (false, false));
+    let follows_the_routes = |device| StreamerDevice::SendOnly {
+        device,
+        tied_websocket: false,
+    };
+    let both = after_the_replies_moved(follows_the_routes, false).await;
+    assert_eq!(both, (true, true));
+    // The routing table leads elsewhere, like into a modem. The tunnel lives
+    // on. The login can't, tied as it is.
+    let tied = |device| StreamerDevice::SendOnly {
+        device,
+        tied_websocket: true,
+    };
+    let tunnel_only = after_the_replies_moved(tied, true).await;
+    assert_eq!(tunnel_only, (true, false));
 }
