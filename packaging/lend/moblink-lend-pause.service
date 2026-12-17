@@ -3,11 +3,11 @@ Description=Pause modem lending while this box sends its own stream
 
 [Service]
 # Only root can see the marker of the stream, so this one passes it on. With the
-# line "carrying" in it the box only passes on the traffic of others, as lending
-# does. Anything else counts as the own stream.
+# line "carrying" in it, and nothing but that, the box only passes on the traffic
+# of others, as lending does. Anything else counts as the own stream.
 RuntimeDirectory=moblink-lend-pause
 WorkingDirectory=/run/moblink-lend-pause
 ExecStart=/bin/sh -c 'while [ -e /run/ceralive/streaming ]; do \
-    if grep -qx carrying /run/ceralive/streaming; then rm -f own-stream; \
+    if echo carrying | cmp -s - /run/ceralive/streaming; then rm -f own-stream; \
     elif [ -e /run/ceralive/streaming ]; then : >own-stream; fi; \
     sleep 1; done'

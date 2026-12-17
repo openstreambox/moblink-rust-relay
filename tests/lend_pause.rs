@@ -75,9 +75,17 @@ fn only_the_own_stream_pauses() {
     std::fs::write(helper.marker(), "").unwrap();
     wait_for("a stream started meanwhile", || helper.paused());
 
-    std::fs::write(helper.marker(), "carrying on\n").unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(helper.paused(), "an unknown line counts as the own stream");
+    // Only the whole file as it is written for passed on traffic is an exception.
+    for unknown in [
+        "carrying on\n",
+        "streaming\ncarrying\n",
+        "carrying\n\n",
+        "carrying",
+    ] {
+        std::fs::write(helper.marker(), unknown).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(helper.paused(), "{unknown:?} counts as the own stream");
+    }
 
     std::fs::remove_file(helper.marker()).unwrap();
     wait_for("the helper ends with the marker", || {
