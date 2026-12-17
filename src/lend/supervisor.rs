@@ -22,7 +22,7 @@ use crate::relay::{Relay, StreamerDevice};
 use crate::utils::MDNS_SERVICE_TYPE;
 
 /// There while the box sends its own stream, see moblink-lend-pause.service.
-const PAUSE_MARKER: &str = "/run/moblink-lend-pause";
+const PAUSE_MARKER: &str = "/run/moblink-lend-pause/own-stream";
 /// The sender of the box's own stream, for systems without the marker.
 const OWN_STREAM: &str = "srtla_send";
 const DEBOUNCE: Duration = Duration::from_secs(15);
