@@ -141,16 +141,48 @@ impl Files {
     }
 
     /// Switching off always ends the lending, also if the file can't be read
-    /// or written.
+    /// or written. It would be back after a restart of the box if the file
+    /// stayed in its place then.
     fn switch_with(&self, sysfs: &Sysfs, on: bool, service: impl Fn(&str) -> bool) -> ExitCode {
         match self.switch_file(sysfs, on) {
             Ok(action) => saved(action, service(action)),
             Err(code) => {
-                if !on && service("stop") {
-                    eprintln!("the service is stopped, but the settings are not changed");
+                if !on {
+                    eprintln!(
+                        "the service {}",
+                        if service("stop") {
+                            "is stopped"
+                        } else {
+                            "could not be stopped"
+                        }
+                    );
+                    self.set_aside();
                 }
                 code
             }
+        }
+    }
+
+    /// Without its settings the service doesn't start.
+    fn set_aside(&self) {
+        let aside = self.settings.with_file_name("settings.unusable");
+        match fs::rename(&self.settings, &aside) {
+            Ok(()) => {
+                if let Some(directory) = self.settings.parent() {
+                    fs::File::open(directory)
+                        .and_then(|directory| directory.sync_all())
+                        .ok();
+                }
+                eprintln!(
+                    "its settings are in {} now, so it stays off",
+                    aside.display()
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "it can lend again when the box restarts: {}",
+                explain(&self.settings, error)
+            ),
         }
     }
 
@@ -671,13 +703,42 @@ mod tests {
             let off = [b"LEND=off\n", settings].concat();
             assert_eq!(fs::read(&files.settings).unwrap(), off);
         }
-        // No file, and one that can't be read
+        // No file, and one that can't be read: it would be back after a restart
+        // of the box.
         fs::remove_file(&files.settings).unwrap();
         assert_eq!(switch(false), no("stop"));
         assert_eq!(switch(true), no(""));
         fs::create_dir(&files.settings).unwrap();
+        fs::write(files.settings.join("kept"), "").unwrap();
+        assert_eq!(switch(true), no(""));
+        assert!(files.settings.exists());
         assert_eq!(switch(false), no("stop"));
+        assert!(!files.settings.exists());
+        assert!(directory.join("settings.unusable/kept").exists());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_lent_that_was_not_chosen() {
+        let directory = std::env::temp_dir().join(format!("lend-{}", uuid::Uuid::new_v4()));
+        let files = Files {
+            settings: directory.join("settings"),
+            status: directory.join("status.json"),
+        };
+        let sysfs = Sysfs::default();
+        for open in ["STREAMS=\nMODEMS=all\n", "STREAMS=auto\nMODEMS=\n"] {
+            let off = format!("LEND=off\nPASSWORD=x\n{open}");
+            files.save(off.as_bytes()).unwrap();
+            let switched = files.switch_with(&sysfs, true, |_| panic!("lends"));
+            assert_eq!(switched, ExitCode::from(WRONG_SETTINGS));
+            assert_eq!(fs::read(&files.settings).unwrap(), off.as_bytes());
+            let switched = files.switch_with(&sysfs, false, |action| action == "restart");
+            assert_eq!(switched, ExitCode::SUCCESS);
+        }
+        fs::remove_dir_all(directory).unwrap();
+        // Nor does setup take an empty answer for it.
+        assert!(check_streams("").is_err());
+        assert!(name_modems(&sysfs, "", "").is_err());
     }
 
     #[test]

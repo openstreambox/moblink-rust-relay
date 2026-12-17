@@ -6,6 +6,7 @@ use super::modems::is_model;
 pub const DEFAULT_PATH: &str = "/data/moblink-lend/settings";
 const DEFAULT_PORT: u16 = 7777;
 const MAX_STREAMS: usize = 8;
+const MAX_MODEMS: usize = 32;
 const MAX_PASSWORD: usize = 128;
 
 /// Deliberately without `Debug`: it holds the password.
@@ -62,6 +63,8 @@ impl fmt::Display for SettingsError {
     }
 }
 
+/// With LEND=off, STREAMS and MODEMS may be empty: still to be chosen. They
+/// can't be switched on like that.
 pub fn parse(contents: &[u8]) -> Result<Settings, SettingsError> {
     let contents = std::str::from_utf8(contents)
         .map_err(|_| SettingsError::new("the file is not plain UTF-8 text"))?;
@@ -69,6 +72,7 @@ pub fn parse(contents: &[u8]) -> Result<Settings, SettingsError> {
     let mut password = None;
     let mut streams = None;
     let mut modems = None;
+    let mut to_choose = None;
     for (index, text) in contents.lines().enumerate() {
         let line = index + 1;
         let text = text.trim();
@@ -94,14 +98,34 @@ pub fn parse(contents: &[u8]) -> Result<Settings, SettingsError> {
                 }
                 password.replace(value.to_string()).is_some()
             }
-            "STREAMS" => match parse_streams(value) {
-                Ok(value) => streams.replace(value).is_some(),
-                Err(problem) => return error(format!("STREAMS: {problem}")),
-            },
-            "MODEMS" => match parse_modems(line, value) {
-                Ok(value) => modems.replace(value).is_some(),
-                Err(problem) => return error(format!("MODEMS: {problem}")),
-            },
+            "STREAMS" => {
+                let value = match parse_streams(value) {
+                    Ok(value) => value,
+                    Err(problem) => {
+                        let problem = SettingsError::at(line, format!("STREAMS: {problem}"));
+                        if !value.is_empty() {
+                            return Err(problem);
+                        }
+                        to_choose.get_or_insert(problem);
+                        Streams::List(vec![])
+                    }
+                };
+                streams.replace(value).is_some()
+            }
+            "MODEMS" => {
+                let value = match parse_modems(line, value) {
+                    Ok(value) => value,
+                    Err(problem) => {
+                        let problem = SettingsError::at(line, format!("MODEMS: {problem}"));
+                        if !value.is_empty() {
+                            return Err(problem);
+                        }
+                        to_choose.get_or_insert(problem);
+                        Modems::List(line, vec![])
+                    }
+                };
+                modems.replace(value).is_some()
+            }
             // Not quoted: it could be a password someone put on its own line.
             _ => return error("unknown key, known are LEND, PASSWORD, STREAMS and MODEMS".into()),
         };
@@ -112,6 +136,9 @@ pub fn parse(contents: &[u8]) -> Result<Settings, SettingsError> {
     let lend = lend.unwrap_or(false);
     if lend && password.is_none() {
         return Err(SettingsError::new("PASSWORD is missing"));
+    }
+    if lend && let Some(problem) = to_choose {
+        return Err(problem);
     }
     Ok(Settings {
         lend,
@@ -192,10 +219,11 @@ pub fn parse_modems(line: usize, value: &str) -> Result<Modems, String> {
             names.push(word.to_string());
         }
     }
-    if names.is_empty() {
-        return Err("give all or at least one modem".into());
+    match names.len() {
+        0 => Err("give all or at least one modem".into()),
+        1..=MAX_MODEMS => Ok(Modems::List(line, names)),
+        _ => Err(format!("more than {MAX_MODEMS} modems")),
     }
-    Ok(Modems::List(line, names))
 }
 
 #[cfg(test)]
@@ -261,7 +289,7 @@ mod tests {
                 "settings line 1: STREAMS: \"192.0.2.1:0\" has no valid port",
             ),
             (
-                "STREAMS=",
+                "STREAMS=\nMODEMS=\nLEND=on\nPASSWORD=x",
                 "settings line 1: STREAMS: give auto or at least one address",
             ),
             (
@@ -285,8 +313,12 @@ mod tests {
                 "settings line 1: MODEMS: \"@04e8:6863\" can't be the name of a modem",
             ),
             (
-                "MODEMS=",
-                "settings line 1: MODEMS: give all or at least one modem",
+                "LEND=on\nPASSWORD=x\nMODEMS= ",
+                "settings line 3: MODEMS: give all or at least one modem",
+            ),
+            (
+                "MODEMS=\nMODEMS=all",
+                "settings line 2: this key is set twice",
             ),
             (
                 "LEND=off\nLEND=on",
@@ -297,6 +329,27 @@ mod tests {
         }
         let many = (1..=9).map(|n| format!("192.0.2.{n} ")).collect::<String>();
         assert!(error(&format!("STREAMS={many}")).contains("more than 8"));
+        let many = |count| {
+            (1..=count)
+                .map(|n| format!("3-{n} 3-{n} "))
+                .collect::<String>()
+        };
+        assert!(parse(format!("MODEMS={}", many(32)).as_bytes()).is_ok());
+        assert!(error(&format!("MODEMS={}", many(33))).contains("more than 32"));
+    }
+
+    #[test]
+    fn what_is_still_to_be_chosen_stays_open_while_off() {
+        let settings = parse(b"LEND=off\nSTREAMS=\nMODEMS=\n").ok().unwrap();
+        assert_eq!(settings.streams, Streams::List(vec![]));
+        assert_eq!(settings.modems, Modems::List(3, vec![]));
+    }
+
+    #[test]
+    fn a_password_is_counted_in_characters() {
+        let password = |length| format!("PASSWORD={}", "\u{1f511}".repeat(length));
+        assert!(parse(password(128).as_bytes()).is_ok());
+        assert!(error(&password(129)).contains("more than 128 characters"));
     }
 
     #[test]
