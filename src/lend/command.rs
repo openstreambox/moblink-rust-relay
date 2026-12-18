@@ -22,6 +22,14 @@ const WRONG_SETTINGS: u8 = 78;
 /// The report is written at every other tick.
 const REPORT_EVERY: Duration = Duration::from_millis(1500);
 
+/// What setup starts from after a file it can't use: no answer is a choice.
+const NOTHING_KEPT: Settings = Settings {
+    lend: false,
+    password: String::new(),
+    streams: Streams::List(vec![]),
+    modems: Modems::List(0, vec![]),
+};
+
 pub struct Files {
     pub settings: PathBuf,
     pub status: PathBuf,
@@ -163,20 +171,28 @@ impl Files {
         }
     }
 
-    /// Without its settings the service doesn't start.
+    /// Without its settings the service doesn't start. What was moved away
+    /// before stays: it can be the only copy of a password.
     fn set_aside(&self) {
-        let aside = self.settings.with_file_name("settings.unusable");
+        let aside = (1..)
+            .map(|number| match number {
+                1 => "settings.unusable".to_string(),
+                _ => format!("settings.unusable.{number}"),
+            })
+            .map(|name| self.settings.with_file_name(name))
+            .find(|aside| fs::symlink_metadata(aside).is_err())
+            .expect("the numbers don't end");
         match fs::rename(&self.settings, &aside) {
             Ok(()) => {
-                if let Some(directory) = self.settings.parent() {
-                    fs::File::open(directory)
-                        .and_then(|directory| directory.sync_all())
-                        .ok();
+                eprintln!("its settings are in {} now", aside.display());
+                let directory = self.settings.parent().unwrap_or(Path::new("."));
+                match fs::File::open(directory).and_then(|directory| directory.sync_all()) {
+                    Ok(()) => eprintln!("it stays off"),
+                    Err(error) => eprintln!(
+                        "it can lend again after a power cut: {}",
+                        explain(directory, error)
+                    ),
                 }
-                eprintln!(
-                    "its settings are in {} now, so it stays off",
-                    aside.display()
-                );
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => eprintln!(
@@ -233,14 +249,18 @@ impl Files {
 
     fn ask(&self, streams: Option<String>, modems: Option<String>) -> Result<String, String> {
         let old = match fs::read(&self.settings) {
-            Ok(contents) => settings::parse(&contents).ok(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Ok(contents) => settings::parse(&contents).unwrap_or_else(|error| {
+                eprintln!("{error}\nnothing of it is kept, so give all of it again");
+                NOTHING_KEPT
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Settings {
+                streams: Streams::Auto,
+                modems: Modems::All,
+                ..NOTHING_KEPT
+            },
             Err(error) => return Err(explain(&self.settings, error)),
         };
-        let keep = old
-            .as_ref()
-            .map(|old| old.password.clone())
-            .unwrap_or_default();
+        let keep = old.password;
         let question = if keep.is_empty() {
             "Moblink password of the streams:"
         } else {
@@ -260,9 +280,9 @@ impl Files {
             },
         )?;
 
-        let old_streams = match old.as_ref().map(|old| &old.streams) {
-            Some(Streams::List(streams)) => join(streams),
-            _ => "auto".to_string(),
+        let old_streams = match &old.streams {
+            Streams::List(streams) => join(streams),
+            Streams::Auto => "auto".to_string(),
         };
         let streams = match streams {
             Some(streams) => check_streams(&streams).map(|()| streams)?,
@@ -277,9 +297,9 @@ impl Files {
             )?,
         };
 
-        let old_modems = match old.as_ref().map(|old| &old.modems) {
-            Some(Modems::List(_, names)) => join(names),
-            _ => "all".to_string(),
+        let old_modems = match &old.modems {
+            Modems::List(_, names) => join(names),
+            Modems::All => "all".to_string(),
         };
         let sysfs = Sysfs::default();
         let name_modems = |answer: &str| name_modems(&sysfs, answer, &old_modems);
@@ -715,6 +735,13 @@ mod tests {
         assert_eq!(switch(false), no("stop"));
         assert!(!files.settings.exists());
         assert!(directory.join("settings.unusable/kept").exists());
+        // The next one doesn't take its place.
+        fs::create_dir(&files.settings).unwrap();
+        fs::write(files.settings.join("later"), "").unwrap();
+        assert_eq!(switch(false), no("stop"));
+        assert!(!files.settings.exists());
+        assert!(directory.join("settings.unusable/kept").exists());
+        assert!(directory.join("settings.unusable.2/later").exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -736,7 +763,10 @@ mod tests {
             assert_eq!(switched, ExitCode::SUCCESS);
         }
         fs::remove_dir_all(directory).unwrap();
-        // Nor does setup take an empty answer for it.
+        // Nor does setup take an empty answer for it. After a file it can't use
+        // that is also what an empty answer stands for.
+        assert!(matches!(NOTHING_KEPT.streams, Streams::List(streams) if streams.is_empty()));
+        assert!(matches!(NOTHING_KEPT.modems, Modems::List(_, names) if names.is_empty()));
         assert!(check_streams("").is_err());
         assert!(name_modems(&sysfs, "", "").is_err());
     }

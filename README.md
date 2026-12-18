@@ -148,7 +148,7 @@ moblink-lend status
 - `moblink-lend status` shows per modem whether replies came back and whether it carries video, not only whether the login worked.
 - While the box sends its own stream, lending pauses. It does when `srtla_send` runs or `/run/ceralive/streaming` exists, except while that file says `carrying` and nothing else: then the box just passes on traffic of others.
 - The settings are in `/data/moblink-lend/settings`, readable by root only. [`settings.example`](packaging/lend/settings.example) describes them. A wrong value stops the service with one line in the journal.
-- `moblink-lend off` always ends the lending. If it can't read or change the settings, it renames them to `settings.unusable`, so that a restart of the box doesn't bring the lending back.
+- `moblink-lend off` always ends the lending. If it can't read or change the settings, it renames them to `settings.unusable` (then `settings.unusable.2` and so on), so that a restart of the box doesn't bring the lending back.
 
 ### Run Streamer
 
