@@ -170,6 +170,12 @@ impl Report {
         }
     }
 
+    pub fn carries(&self) -> bool {
+        self.modems
+            .iter()
+            .any(|modem| modem.state == LinkState::Carrying)
+    }
+
     /// Replaces the file in one step. Everyone may read it.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let mut contents = serde_json::to_vec_pretty(self)?;

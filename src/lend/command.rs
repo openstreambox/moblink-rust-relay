@@ -1,5 +1,7 @@
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -78,7 +80,7 @@ impl Files {
         };
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut written: Option<(Instant, State)> = None;
+        let mut written = None;
         loop {
             tokio::select! {
                 _ = ticks.tick() => {}
@@ -90,8 +92,9 @@ impl Files {
                 notify("READY=1");
             }
             let now = Instant::now();
-            if is_due(written, now, report.state) {
-                written = Some((now, report.state));
+            let news = (report.state, report.carries());
+            if is_due(written, now, news) {
+                written = Some((now, news));
                 self.report(report);
             }
             notify("WATCHDOG=1");
@@ -174,15 +177,21 @@ impl Files {
     /// Without its settings the service doesn't start. What was moved away
     /// before stays: it can be the only copy of a password.
     fn set_aside(&self) {
-        let aside = (1..)
+        let (aside, moved) = (1..)
             .map(|number| match number {
                 1 => "settings.unusable".to_string(),
                 _ => format!("settings.unusable.{number}"),
             })
             .map(|name| self.settings.with_file_name(name))
-            .find(|aside| fs::symlink_metadata(aside).is_err())
+            .map(|aside| {
+                let moved = rename_to_free(&self.settings, &aside);
+                (aside, moved)
+            })
+            .find(|(_, moved)| {
+                !matches!(moved, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+            })
             .expect("the numbers don't end");
-        match fs::rename(&self.settings, &aside) {
+        match moved {
             Ok(()) => {
                 eprintln!("its settings are in {} now", aside.display());
                 let directory = self.settings.parent().unwrap_or(Path::new("."));
@@ -335,6 +344,27 @@ fn systemctl(action: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Fails if the new name is taken, whoever took it and whenever.
+fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    let name = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (name(from)?, name(to)?);
+    // SAFETY: both names end in a zero and outlive the call.
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn saved(action: &str, done: bool) -> ExitCode {
     if !done {
         return failed(format!("saved, but systemctl {action} {UNIT} failed"));
@@ -343,9 +373,13 @@ fn saved(action: &str, done: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The state, and whether a stream runs through a modem: others hold a restart
+/// of the box back for that, so it doesn't wait for the next report.
+type News = (State, bool);
+
 /// By a clock that nobody can set back
-fn is_due(written: Option<(Instant, State)>, now: Instant, state: State) -> bool {
-    written.is_none_or(|(at, last)| last != state || now.duration_since(at) >= REPORT_EVERY)
+fn is_due(written: Option<(Instant, News)>, now: Instant, news: News) -> bool {
+    written.is_none_or(|(at, last)| last != news || now.duration_since(at) >= REPORT_EVERY)
 }
 
 pub fn modems(as_json: bool) -> ExitCode {
@@ -742,6 +776,16 @@ mod tests {
         assert!(!files.settings.exists());
         assert!(directory.join("settings.unusable/kept").exists());
         assert!(directory.join("settings.unusable.2/later").exists());
+        // A file is moved over nothing either, not even over a dangling link.
+        let third = directory.join("settings.unusable.3");
+        std::os::unix::fs::symlink("nowhere", &third).unwrap();
+        files.save(b"PASSWORD=x\n").unwrap();
+        files.set_aside();
+        assert!(fs::symlink_metadata(&third).unwrap().is_symlink());
+        assert_eq!(
+            fs::read(directory.join("settings.unusable.4")).unwrap(),
+            b"PASSWORD=x\n"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -774,13 +818,14 @@ mod tests {
     #[test]
     fn reports_come_every_two_seconds() {
         let start = Instant::now();
-        let due = |millis, state| {
+        let due = |millis, news| {
             let now = start + Duration::from_millis(millis);
-            is_due(Some((start, State::Waiting)), now, state)
+            is_due(Some((start, (State::Lending, false))), now, news)
         };
-        assert!(is_due(None, start, State::Waiting));
-        assert!(!due(1001, State::Waiting));
-        assert!(due(1999, State::Waiting));
-        assert!(due(1, State::Lending));
+        assert!(is_due(None, start, (State::Lending, false)));
+        assert!(!due(1001, (State::Lending, false)));
+        assert!(due(1999, (State::Lending, false)));
+        assert!(due(1, (State::Waiting, false)));
+        assert!(due(1, (State::Lending, true)));
     }
 }
