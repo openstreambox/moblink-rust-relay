@@ -348,9 +348,11 @@ fn systemctl(action: &str) -> bool {
 fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
     let name = |path: &Path| CString::new(path.as_os_str().as_bytes());
     let (from, to) = (name(from)?, name(to)?);
-    // SAFETY: both names end in a zero and outlive the call.
+    // musl has no renameat2() wrapper, so the static builds call the kernel
+    // directly. SAFETY: both names end in a zero and outlive the call.
     let done = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
