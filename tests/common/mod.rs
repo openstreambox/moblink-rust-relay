@@ -146,27 +146,31 @@ impl Session {
     /// Sends `{"request": {"id": n, "data": data}}` and waits for the response
     /// carrying the same id.
     pub async fn request(&mut self, data: Value) -> Value {
+        self.try_request(data).await.unwrap()
+    }
+
+    async fn try_request(&mut self, data: Value) -> Result<Value, &'static str> {
         self.next_id += 1;
         let id = self.next_id;
         let text = json!({ "request": { "id": id, "data": data } }).to_string();
         self.commands
             .send(SessionCommand::Send(Message::Text(text.into())))
             .await
-            .expect("session task alive");
+            .map_err(|_| "session task ended")?;
         timeout(Duration::from_secs(5), async {
             loop {
                 let value = self
                     .responses
                     .recv()
                     .await
-                    .expect("relay closed the session");
+                    .ok_or("relay closed the session")?;
                 if value["response"]["id"] == id {
-                    return value;
+                    return Ok(value);
                 }
             }
         })
         .await
-        .expect("relay response")
+        .map_err(|_| "no relay response")?
     }
 
     /// Asks the relay for a tunnel to `destination` and returns the UDP port
@@ -192,6 +196,10 @@ impl Session {
 
     pub async fn status(&mut self) -> Value {
         self.request(json!({ "status": {} })).await
+    }
+
+    pub async fn is_answered(&mut self) -> bool {
+        self.try_request(json!({ "status": {} })).await.is_ok()
     }
 
     /// Sends a close frame and keeps the connection open until the relay

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    systemd-sysusers moblink-lend.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl stop moblink-lend-pause.path moblink-lend-pause.service || true
+        systemctl restart moblink-lend-pause.path moblink-lend.service || true
+    fi
+fi

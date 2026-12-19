@@ -621,7 +621,7 @@ mod runtime_tests {
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::Notify;
     use tokio::time::timeout;
-    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::{Error as WsError, Message};
     use tokio_tungstenite::{WebSocketStream, accept_async};
 
     use super::*;
@@ -779,17 +779,26 @@ mod runtime_tests {
                         panic!("expected status response");
                     };
                     assert_eq!(status.battery_percentage, Some(73));
+                    // If a pong is still unread when the relay closes TCP, the
+                    // peer gets a reset, maybe even before the close frame.
+                    let is_reset = |error: &std::io::Error| {
+                        error.kind() == std::io::ErrorKind::ConnectionReset
+                    };
                     loop {
-                        match peer.next().await.unwrap().unwrap() {
-                            Message::Ping(payload) => peer.send(Message::Pong(payload)).await.unwrap(),
-                            Message::Close(_) => break,
+                        match peer.next().await.unwrap() {
+                            Ok(Message::Ping(_)) => {}
+                            Ok(Message::Close(_)) => break,
+                            Err(WsError::Io(error)) if is_reset(&error) => return,
                             other => panic!("expected close, got {other:?}"),
                         }
                     }
                     // Read TCP directly without flushing its queued
                     // close reply. The relay must close TCP by itself.
-                    let tcp = peer.get_mut();
-                    assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
+                    match peer.get_mut().read(&mut [0]).await {
+                        Ok(0) => {}
+                        Err(error) if is_reset(&error) => {}
+                        other => panic!("expected the end, got {other:?}"),
+                    }
                 },
             );
         })

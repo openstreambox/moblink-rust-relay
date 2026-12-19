@@ -1,0 +1,51 @@
+[Unit]
+Description=Lend this box's modems to Moblink streams
+Documentation=file:/usr/share/doc/moblink-lend/settings.example
+After=network.target
+ConditionPathExists=/data/moblink-lend/settings
+RequiresMountsFor=/data/moblink-lend
+# Wrong settings end it for good, everything else is tried again forever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=moblink-lend
+# Only root can read the settings. The service gets a copy.
+LoadCredential=settings:/data/moblink-lend/settings
+# For a file that was written by hand.
+ExecStartPre=+-/bin/chmod go= /data/moblink-lend /data/moblink-lend/settings
+ExecStart=/usr/bin/moblink-lend run
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+WatchdogSec=30
+TimeoutStopSec=10
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=50
+UMask=0022
+# The last status stays readable after a stop.
+RuntimeDirectory=moblink-lend
+RuntimeDirectoryPreserve=yes
+MemoryMax=64M
+TasksMax=64
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateDevices=yes
+PrivateTmp=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

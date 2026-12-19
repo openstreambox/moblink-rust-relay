@@ -1,0 +1,22 @@
+# Copy to /data/moblink-lend/settings, or let `moblink-lend setup` write it.
+# After a change: systemctl restart moblink-lend
+#
+# Everything after the first = is the value, without quotes.
+
+# on or off. While it is off, STREAMS and MODEMS may be empty: still to be
+# chosen. It can't be switched on before they are.
+LEND=on
+
+# The Moblink password of the streams
+PASSWORD=
+
+# auto: streams that announce themselves on the box's own network.
+# Otherwise up to 8 IPv4 addresses, separated by spaces. Port 7777 if left out.
+STREAMS=auto
+#STREAMS=192.0.2.10 192.0.2.11:7777
+
+# all: every modem. Never Ethernet or Wi-Fi.
+# Otherwise up to 32 names from `moblink-lend modems`, separated by spaces: a USB
+# port, for a phone or a stick together with its USB ID.
+MODEMS=all
+#MODEMS=3-1.1.3 3-1.3@04e8:6863

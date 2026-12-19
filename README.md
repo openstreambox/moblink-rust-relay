@@ -126,6 +126,30 @@ By default the service discovers streamers over multicast DNS. Pass one or more 
 
 The runtime status file is rewritten whenever relays or streamers change. It contains a JSON object with `connected`, `manual_streamer`, a `streamers` array, and a `relays` array (each relay reporting its interface name, interface address, and the streamer name, URL, and host it serves).
 
+### Lend Modems With `moblink-lend`
+
+`moblink-lend` is for a box whose modems should help a stream that runs somewhere else. It is a systemd service with one settings file, packaged as `moblink-lend_*.deb` for arm64 and amd64.
+
+To the stream, `moblink-lend` is a normal Moblink relay. The difference is what runs on the box:
+
+- `moblink-relay-service` offers every network interface it finds unless you filter them. On the stream's own network that includes the cable or Wi-Fi the stream already uses. It binds to their addresses, leaves routing and startup to you, and reports whether it is connected.
+- `moblink-lend` offers only modems. It ties each relay to its modem without touching the routes, starts with the box, pauses while the box sends its own stream, and reports per modem whether data came back.
+
+Use `moblink-relay-service` to pass on any interface, and `moblink-lend` to leave a box's modems ready for somebody else's stream.
+
+```bash
+sudo apt install ./moblink-lend_*_arm64.deb
+sudo moblink-lend setup
+moblink-lend status
+```
+
+- It lends modems only, never Ethernet or Wi-Fi. `MODEMS=all` takes every modem, a list takes names from `moblink-lend modems`. Phones and USB sticks that look like a network card have to be named, and only that phone or stick is lent, not what is plugged into the same port later.
+- Each relay is tied to its modem and to the local interface towards the stream. It changes no routes and no routing rules. If only a modem leads to the stream, the status says so and nothing is lent.
+- `moblink-lend status` shows per modem whether replies came back and whether it carries video, not only whether the login worked.
+- While the box sends its own stream, lending pauses. It does when `srtla_send` runs or `/run/ceralive/streaming` exists, except while that file says `carrying` and nothing else: then the box just passes on traffic of others.
+- The settings are in `/data/moblink-lend/settings`, readable by root only. [`settings.example`](packaging/lend/settings.example) describes them. A wrong value stops the service with one line in the journal.
+- `moblink-lend off` always ends the lending. If it can't read or change the settings, it renames them to `settings.unusable` (then `settings.unusable.2` and so on), so that a restart of the box doesn't bring the lending back.
+
 ### Run Streamer
 
 ```bash

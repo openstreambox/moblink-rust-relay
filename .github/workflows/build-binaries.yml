@@ -95,7 +95,7 @@ jobs:
             aarch64-unknown-linux-musl) strip_cmd=aarch64-linux-gnu-strip ;;
             *) exit 0 ;;
           esac
-          for bin in moblink-relay moblink-relay-service moblink-streamer; do
+          for bin in moblink-relay moblink-relay-service moblink-streamer moblink-lend; do
             $strip_cmd target/${{ matrix.target }}/release/$bin
           done
 
@@ -103,9 +103,17 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          for bin in moblink-relay moblink-relay-service moblink-streamer; do
+          for bin in moblink-relay moblink-relay-service moblink-streamer moblink-lend; do
             cp target/${{ matrix.target }}/release/$bin dist/$bin-${{ matrix.target }}
           done
+          case ${{ matrix.target }} in
+            x86_64-unknown-linux-musl) arch=amd64 ;;
+            aarch64-unknown-linux-musl) arch=arm64 ;;
+            *) arch= ;;
+          esac
+          if [ -n "$arch" ]; then
+            packaging/lend/build-deb.sh dist/moblink-lend-${{ matrix.target }} $arch dist
+          fi
           cd dist
           sha256sum moblink-* > SHA256SUMS-${{ matrix.target }}
           cat SHA256SUMS-${{ matrix.target }}
@@ -160,6 +168,7 @@ jobs:
           # Modules do not autoload from inside a user namespace. Without
           # numdummies=0 loading the driver would create dummy0 on the host.
           sudo modprobe dummy numdummies=0
+          sudo modprobe veth
           cargo +$TOOLCHAIN test --locked --test netns_failures --no-run
           MOBLINK_TEST_NETNS=1 unshare --map-root-user --net -- \
             sh -c "ip link set lo up && exec cargo +$TOOLCHAIN test --locked --offline --test netns_failures -- --ignored"
@@ -238,6 +247,7 @@ jobs:
             - moblink-relay
             - moblink-relay-service
             - moblink-streamer
+            - moblink-lend, also as a Debian package for x86_64 and ARM64
 
             ## Architectures (all statically linked against MUSL, no glibc requirement):
             - x86_64 (MUSL)
